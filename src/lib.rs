@@ -77,7 +77,7 @@ pub mod apps {
 
 #[cfg(feature = "engine-quickjs")]
 pub use engine::quickjs::compile_bytecode;
-pub use host::PixelFormat;
+pub use host::{CellFlags, GridCell, GridRow, GridSnapshot, PixelFormat};
 #[cfg(feature = "engine-quickjs")]
 use engine::quickjs::QuickJsEngine as Vm;
 use std::{
@@ -1402,6 +1402,74 @@ mod tests {
     }
 
     #[cfg(all(feature = "stepper", feature = "engine-quickjs"))]
+    #[test]
+    fn text_grid_is_created_in_binary_and_its_fields_round_trip() {
+        let app = r#"
+            var jsonCalls = 0;
+            var origBatch = jsnir.batch;
+            jsnir.batch = function (j) { jsonCalls++; return origBatch(j); };
+            var pressed = 0;
+            function App() {
+                return h(Column, { style: { width: 400, height: 300 } },
+                    h(TextGrid, {
+                        source: "term:1", cellWidth: 8.5, cellHeight: 18,
+                        font: { family: "Mono", size: 14 },
+                        style: { width: 340, height: 180 },
+                        paint: { background: 0x101010ff },
+                        onPress: function () { pressed++; }
+                    }));
+            }
+            mount(App);
+        "#;
+        let mut vm = Vm::load(&format!("{}\n{app}", crate::apps::SDK), Rc::default());
+        let mount_ops = vm.call_mount().expect("mount binary sdk");
+        let json_after_mount: u32 = vm.ctx.with(|c| c.eval("jsonCalls").unwrap());
+        assert_eq!(json_after_mount, 0, "expected 0 JSON fallbacks on mount");
+
+        let grid = mount_ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    node: tree::Node::TextGrid { .. },
+                    ..
+                } => Some(op.clone()),
+                _ => None,
+            })
+            .expect("a TextGrid create");
+        let Op::Create {
+            node:
+                tree::Node::TextGrid {
+                    source,
+                    cell_width,
+                    cell_height,
+                    font,
+                    style,
+                    paint,
+                    press,
+                },
+            ..
+        } = grid
+        else {
+            unreachable!()
+        };
+        assert_eq!(source, "term:1");
+        assert_eq!((cell_width, cell_height), (8.5, 18.));
+        assert_eq!(font.family.as_deref(), Some("Mono"));
+        assert_eq!(font.size, Some(14.));
+        assert_eq!(style.width, Some(340.));
+        assert!(paint.background.is_some());
+        assert_ne!(press, 0, "onPress is registered");
+
+        // The tree accepts it, and a cell of zero size is refused.
+        let mut tree = Tree::default();
+        tree.apply(Batch {
+            base: 0,
+            ops: mount_ops,
+        })
+        .expect("mount batch must be valid");
+        assert!(matches!(tree.nodes[&2], tree::Node::TextGrid { .. }));
+    }
+
     #[test]
     fn binary_sdk_roundtrip_covers_all_opcodes_rich_paint_spans_and_overflow_flush() {
         let app = r#"

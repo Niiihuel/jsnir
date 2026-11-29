@@ -271,6 +271,7 @@ pub(crate) const OP_CREATE_LIST: u32 = 21;
 pub(crate) const OP_SET_FIELD: u32 = 22;
 pub(crate) const OP_SET_SPANS: u32 = 23;
 pub(crate) const OP_VIRTUAL_LIST: u32 = 24;
+pub(crate) const OP_CREATE_TEXT_GRID: u32 = 25;
 
 #[inline]
 fn next_word(words: &[u32], i: &mut usize) -> Result<u32, String> {
@@ -1291,6 +1292,46 @@ pub fn decode_commands(
                         source,
                         style,
                         paint,
+                    },
+                });
+            }
+            OP_CREATE_TEXT_GRID => {
+                let id = next_u16(words, &mut i)?;
+                let parent = next_opt_u16(words, &mut i)?;
+                let before = next_opt_u16(words, &mut i)?;
+                let source = take_str(words, &mut i, strings)?;
+                let cell_width = next_f32(words, &mut i)?;
+                let cell_height = next_f32(words, &mut i)?;
+                let press = next_u16(words, &mut i)?;
+                // Bit 0: font, bit 1: style, bit 2: paint.
+                let flags = next_word(words, &mut i)?;
+                let font = if flags & 1 != 0 {
+                    decode_font(words, &mut i, strings)?
+                } else {
+                    Font::default()
+                };
+                let style = if flags & 2 != 0 {
+                    decode_style(words, &mut i, strings)?
+                } else {
+                    Style::default()
+                };
+                let paint = if flags & 4 != 0 {
+                    std::sync::Arc::new(decode_paint(words, &mut i, strings)?)
+                } else {
+                    std::sync::Arc::default()
+                };
+                out.push(Op::Create {
+                    id,
+                    parent,
+                    before,
+                    node: Node::TextGrid {
+                        source,
+                        cell_width,
+                        cell_height,
+                        font,
+                        style,
+                        paint,
+                        press,
                     },
                 });
             }

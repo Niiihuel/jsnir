@@ -80,7 +80,8 @@ type Node =
     | { kind: "input"; text?: string; selection?: [number, number]; submit?: number; change?: number; placeholder?: string; placeholderColor?: number | undefined; multiline?: boolean; submitOnEnter?: boolean; retainOnSubmit?: boolean; purpose?: InputPurpose; style?: Style; font?: Font; paint?: Paint }
     | { kind: "box"; style?: Style; paint?: Paint; press?: number; disabled?: boolean; hover?: number; contextmenu?: number; dismiss?: number; scroll?: number; drag?: number }
     | { kind: "icon"; icon: IconName; size: number; stroke: number; style?: Style; paint?: Paint }
-    | { kind: "image"; source: string; style?: Style; paint?: Paint };
+    | { kind: "image"; source: string; style?: Style; paint?: Paint }
+    | { kind: "textgrid"; source: string; cellWidth: number; cellHeight: number; font?: Font; style?: Style; paint?: Paint; press?: number };
 type Operation =
     | { op: "create"; id: number; parent?: number | undefined; before?: number | undefined; node: Node }
     | { op: "move"; id: number; before: number | undefined }

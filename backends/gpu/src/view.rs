@@ -545,6 +545,8 @@ impl View {
                             .masked(mask),
                     );
                 }
+                // Phase 2: lower `TextGrid` cells into the glyph atlas and fills. Nothing is drawn yet.
+                Item::Grid { .. } => {}
                 Item::Editor {
                     rect,
                     frame,

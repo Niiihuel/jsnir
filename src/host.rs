@@ -166,6 +166,21 @@ pub enum Item {
         round_clip: Option<(Rect, Corners)>,
         mask: Option<(ImageData, Rect)>,
     },
+    /// The cells of a `TextGrid`, in `rect` (its box). `cell` is the logical size of a cell (device size: `cell * zoom`
+    /// stretched by `stretch`), `font` the node's font. `opacity` and `brightness` multiply the colors, as the other items' do.
+    /// `grid` shares its rows with the host.
+    Grid {
+        rect: Rect,
+        cell: [f32; 2],
+        font: TextStyle,
+        zoom: f32,
+        stretch: [f32; 2],
+        opacity: f32,
+        brightness: f32,
+        clip: Rect,
+        round_clip: Option<(Rect, Corners)>,
+        grid: Arc<GridSnapshot>,
+    },
     /// The focused field's text, selection and caret.
     Editor {
         rect: Rect,
@@ -233,6 +248,62 @@ pub struct ImageRegion {
 
 // Updates whose rectangles a dynamic image keeps. A view further behind than these writes the whole image.
 const DYNAMIC_HISTORY: usize = 8;
+
+/// Style bits of a `GridCell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellFlags(pub u16);
+
+impl CellFlags {
+    pub const BOLD: Self = Self(1 << 0);
+    pub const ITALIC: Self = Self(1 << 1);
+    pub const UNDERLINE: Self = Self(1 << 2);
+    pub const STRIKE: Self = Self(1 << 3);
+    pub const DIM: Self = Self(1 << 4);
+    /// The cell holds a wide grapheme that occupies this cell and the next.
+    pub const WIDE: Self = Self(1 << 5);
+    /// The second cell of a `WIDE` one. It draws nothing of its own.
+    pub const WIDE_SPACER: Self = Self(1 << 6);
+
+    /// Whether every bit of `flags` is set.
+    pub fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+}
+
+impl std::ops::BitOr for CellFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// One cell of a `TextGrid`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridCell {
+    /// One grapheme; "" is an empty cell.
+    pub text: String,
+    pub fg: Rgba,
+    /// `None` is transparent: the node's paint shows through.
+    pub bg: Option<Rgba>,
+    pub flags: CellFlags,
+    pub underline: Option<Rgba>,
+}
+
+/// One row of a `TextGrid`. `version` is new whenever the row is replaced, so a backend can cache what it drew for
+/// a row by `(version, scale)`. All rows draw from one counter, so no two rows ever share a version.
+#[derive(Debug, PartialEq)]
+pub struct GridRow {
+    pub version: u64,
+    pub cells: Arc<[GridCell]>,
+}
+
+/// The rows of one `TextGrid` source. A frame shares them by `Arc`: rows the host did not replace are not copied.
+#[derive(Debug, Clone, Default)]
+pub struct GridSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub rows_data: Vec<Arc<GridRow>>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowSpec {
@@ -1070,6 +1141,41 @@ fn transform_leaving_item(
                 .as_ref()
                 .map(|(img, mrect)| (img.clone(), xform_rect(*mrect, center, delta, scale))),
         },
+        Item::Grid {
+            rect,
+            cell,
+            font,
+            zoom,
+            stretch,
+            opacity,
+            brightness,
+            clip,
+            round_clip,
+            grid,
+        } => {
+            let k = [zoom * stretch[0] * scale[0], zoom * stretch[1] * scale[1]];
+            let (new_zoom, new_stretch) = scale_zoom_stretch(k);
+            Item::Grid {
+                rect: xform_rect(*rect, center, delta, scale),
+                // `cell` stays in logical pixels: `zoom` and `stretch` carry the scale, as for `Text`.
+                cell: *cell,
+                font: font.clone(),
+                zoom: new_zoom,
+                stretch: new_stretch,
+                opacity: *opacity,
+                brightness: *brightness,
+                clip: xform_clip(*clip, parent_clip, child_owned_clip, center, delta, scale),
+                round_clip: xform_round_clip(
+                    *round_clip,
+                    parent_round_clip,
+                    child_owned_round,
+                    center,
+                    delta,
+                    scale,
+                ),
+                grid: Arc::clone(grid),
+            }
+        }
         Item::Text {
             rect,
             text,
@@ -1445,6 +1551,9 @@ pub struct Host {
     pending_drag_move: Option<[f32; 2]>,
     drag_moves_inflight: u16,
     images: HashMap<String, ImageData>,
+    grids: HashMap<String, Arc<GridSnapshot>>,
+    // Feeds `GridRow::version`. Shared by every row, so a version is never reused.
+    grid_generation: u64,
     image_generation: u64,
     // Changes with every font change: a backend drops the text bitmaps it made with the old fonts.
     font_epoch: u64,
@@ -1698,6 +1807,8 @@ impl Host {
             pending_drag_move: None,
             drag_moves_inflight: 0,
             images: HashMap::new(),
+            grids: HashMap::new(),
+            grid_generation: 0,
             image_generation: 0,
             font_epoch: 0,
             hide_caret: false,
@@ -2550,6 +2661,60 @@ impl Host {
         self.invalidate();
     }
 
+    /// Sets the size of the `TextGrid` with this `source`, in cells. Rows past `rows` are dropped and new rows are
+    /// empty. Cells past `cols` are not drawn.
+    pub fn set_grid_size(&mut self, source: &str, cols: u16, rows: u16) {
+        let grid = Arc::make_mut(
+            self.grids
+                .entry(source.to_owned())
+                .or_insert_with(Default::default),
+        );
+        grid.cols = cols;
+        grid.rows = rows;
+        grid.rows_data.truncate(rows as usize);
+        while grid.rows_data.len() < rows as usize {
+            self.grid_generation += 1;
+            grid.rows_data.push(Arc::new(GridRow {
+                version: self.grid_generation,
+                cells: Arc::from(Vec::new()),
+            }));
+        }
+        self.invalidate();
+    }
+
+    /// Replaces whole rows of the `TextGrid` with this `source`. Only those rows change: the others keep their `Arc`s.
+    /// Rows beyond the grid's size, or any row of an unknown source, are ignored.
+    pub fn set_grid_rows(
+        &mut self,
+        source: &str,
+        rows: impl IntoIterator<Item = (u16, Vec<GridCell>)>,
+    ) {
+        let Some(grid) = self.grids.get_mut(source) else {
+            return;
+        };
+        let mut changed = false;
+        for (row, cells) in rows {
+            let Some(slot) = Arc::make_mut(grid).rows_data.get_mut(row as usize) else {
+                continue;
+            };
+            self.grid_generation += 1;
+            *slot = Arc::new(GridRow {
+                version: self.grid_generation,
+                cells: cells.into(),
+            });
+            changed = true;
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// Stops drawing the `TextGrid` with this `source`; nodes that name it draw nothing.
+    pub fn remove_grid(&mut self, source: &str) {
+        self.grids.remove(source);
+        self.invalidate();
+    }
+
     /// Fires due timers and applies the batches that arrived. When an event was just sent within
     /// `wait_budget` (default 800 µs), waits up to that deadline so fast JS answers land in the current frame
     /// without delaying frames when JS is slow.
@@ -3169,6 +3334,7 @@ impl Host {
             let is_primary = match self.tree.nodes.get(&node)? {
                 Node::Input { .. } | Node::Box { disabled: true, .. } => true,
                 Node::Box { press, drag, .. } => *press != 0 || *drag != 0,
+                Node::TextGrid { press, .. } => *press != 0,
                 _ => false,
             };
             if is_primary
@@ -3351,7 +3517,7 @@ impl Host {
     }
 
     fn pressable(&self, id: u16) -> bool {
-        matches!(self.tree.nodes.get(&id), Some(Node::Box { press, disabled: false, .. }) if *press != 0)
+        matches!(self.tree.nodes.get(&id), Some(Node::Box { press, disabled: false, .. } | Node::TextGrid { press, .. }) if *press != 0)
     }
 
     fn draggable(&self, id: u16) -> bool {
@@ -3466,7 +3632,7 @@ impl Host {
         }
         match node {
             Node::Input { .. } => Some(Cursor::Text),
-            Node::Box { press, .. } if *press != 0 => Some(Cursor::Pointer),
+            Node::Box { press, .. } | Node::TextGrid { press, .. } if *press != 0 => Some(Cursor::Pointer),
             _ => None,
         }
     }
@@ -3621,7 +3787,7 @@ impl Host {
         if let Some(id) = pressed
             && !moved
             && self.pointer.and_then(|p| self.primary_target(p)) == Some(id)
-            && let Some(Node::Box { press, .. }) = self.tree.nodes.get(&id)
+            && let Some(Node::Box { press, .. } | Node::TextGrid { press, .. }) = self.tree.nodes.get(&id)
         {
             let callback = *press;
             self.send(Event {
@@ -3784,7 +3950,7 @@ impl Host {
         }
         match node {
             Node::Input { .. } | Node::Button { .. } => true,
-            Node::Box { press, .. } => *press != 0,
+            Node::Box { press, .. } | Node::TextGrid { press, .. } => *press != 0,
             _ => false,
         }
     }
@@ -4746,6 +4912,7 @@ impl Host {
                 virtual_lists: &self.virtual_lists,
                 bound_rows: &self.bound_rows,
                 images: &self.images,
+                grids: &self.grids,
                 cull_bounds: &self.cull_bounds,
                 cull_special: &self.cull_special,
                 hovered: self.hovered,
@@ -5764,6 +5931,7 @@ struct Walker<'a> {
     virtual_lists: &'a HashMap<u16, (u64, VirtualList)>,
     bound_rows: &'a HashMap<u16, (u16, u64)>,
     images: &'a HashMap<String, ImageData>,
+    grids: &'a HashMap<String, Arc<GridSnapshot>>,
     cull_bounds: &'a [[f32; 4]],
     cull_special: &'a [bool],
     hovered: Option<u16>,
@@ -6901,6 +7069,28 @@ impl<'a> Walker<'a> {
                     });
                 }
             }
+            Node::TextGrid {
+                source,
+                cell_width,
+                cell_height,
+                font,
+                ..
+            } if body_visible => {
+                if let Some(grid) = self.grids.get(source).filter(|_| !hidden) {
+                    self.items.push(Item::Grid {
+                        rect: body_screen,
+                        cell: [*cell_width, *cell_height],
+                        font: TextStyle::resolve(font),
+                        zoom: text_zoom,
+                        stretch: text_stretch,
+                        opacity: body_inner.opacity,
+                        brightness: body_inner.brightness,
+                        clip: body_clip,
+                        round_clip: body_round_clip,
+                        grid: Arc::clone(grid),
+                    });
+                }
+            }
             Node::Input {
                 text,
                 font,
@@ -7085,6 +7275,7 @@ impl<'a> Walker<'a> {
         }
         if body_visible {
             if matches!(node, Node::Box { press, contextmenu, drag, .. } if *press != 0 || *contextmenu != 0 || *drag != 0)
+                || matches!(node, Node::TextGrid { press, .. } if *press != 0)
             {
                 self.hits.push(Hit {
                     rect: body_on_screen,
@@ -7596,6 +7787,138 @@ mod tests {
         assert!(texts(&host).contains(&"v2:5".into()));
         click(&mut host, "plus");
         assert!(texts(&host).contains(&"v2:6".into()), "{:?}", texts(&host));
+    }
+
+    // A `TextGrid` "g" in a 2x scaled scrolling box that clips it, and a `TextGrid` "plain" in the open.
+    fn grid_host() -> Host {
+        let app = r#"
+            function App() {
+                return h(Column, { style: { width: 200, height: 120 } },
+                    h(Column, { style: { width: 100, height: 50, scroll: true }, paint: { scaleX: 2, scaleY: 2 } },
+                        h(TextGrid, { source: "g", cellWidth: 10, cellHeight: 20, style: { width: 300, height: 150 } })),
+                    h(TextGrid, { source: "plain", cellWidth: 8, cellHeight: 16, style: { width: 80, height: 32 } }));
+            }
+            mount(App);
+        "#;
+        Host::new(
+            format!("{}\n{app}", crate::apps::SDK),
+            "{}".into(),
+            TextEngine::default(),
+        )
+    }
+
+    fn grid_row(text: &str) -> Vec<GridCell> {
+        text.chars()
+            .map(|c| GridCell {
+                text: c.to_string(),
+                fg: [255; 4],
+                bg: None,
+                flags: CellFlags::default(),
+                underline: None,
+            })
+            .collect()
+    }
+
+    // The grid items of the next frame.
+    fn grid_items(host: &mut Host) -> Vec<Item> {
+        host.frame(640., 560., 1., 4096)
+            .items
+            .into_iter()
+            .filter(|item| matches!(item, Item::Grid { .. }))
+            .collect()
+    }
+
+    // The snapshot the next frame draws for the grid whose cell is `cell` logical pixels wide.
+    fn grid_snapshot(host: &mut Host, cell: f32) -> Arc<GridSnapshot> {
+        grid_items(host)
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Grid { cell: [w, _], grid, .. } if w == cell => Some(grid),
+                _ => None,
+            })
+            .expect("a grid item of that cell width")
+    }
+
+    #[test]
+    fn grid_items_follow_their_source_clip_and_zoom() {
+        let mut host = grid_host();
+        host.set_grid_size("g", 30, 7);
+        settle(&mut host);
+        // "plain" has no grid yet, so it draws nothing.
+        let items = grid_items(&mut host);
+        let [Item::Grid { rect, clip, zoom, cell, grid, .. }] = &items[..] else {
+            panic!("expected one grid item, got {}", items.len())
+        };
+        assert_eq!(*cell, [10., 20.]);
+        assert_eq!(*zoom, 2.);
+        assert_eq!((grid.cols, grid.rows), (30, 7));
+        // The grid is 300 × 150 logical pixels inside a 100 × 50 box scaled 2x around its center: the box is
+        // (-50, -25, 200, 100) in the window, and the window cuts it to (0, 0, 150, 75).
+        assert_eq!((rect[2], rect[3]), (600., 300.));
+        assert_eq!(*clip, [0., 0., 150., 75.]);
+
+        host.set_grid_size("plain", 10, 4);
+        settle(&mut host);
+        assert_eq!(grid_items(&mut host).len(), 2);
+    }
+
+    #[test]
+    fn grid_rows_replace_only_their_rows_and_bump_their_versions() {
+        let mut host = grid_host();
+        host.set_grid_size("plain", 3, 2);
+        host.set_grid_rows("plain", [(0, grid_row("abc")), (1, grid_row("def"))]);
+        settle(&mut host);
+        let before = grid_snapshot(&mut host, 8.);
+        // Nothing changed: the next frame shares the snapshot.
+        assert!(Arc::ptr_eq(&before, &grid_snapshot(&mut host, 8.)));
+
+        host.set_grid_rows("plain", [(1, grid_row("xyz"))]);
+        let after = grid_snapshot(&mut host, 8.);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(&before.rows_data[0], &after.rows_data[0]));
+        assert_eq!(before.rows_data[0].version, after.rows_data[0].version);
+        assert!(after.rows_data[1].version > before.rows_data[1].version);
+        assert_eq!(after.rows_data[1].cells[0].text, "x");
+    }
+
+    #[test]
+    fn grid_size_drops_and_adds_rows_and_out_of_range_rows_are_ignored() {
+        let mut host = grid_host();
+        host.set_grid_size("plain", 3, 2);
+        host.set_grid_rows("plain", [(5, grid_row("x")), (1, grid_row("y"))]);
+        let grid = &host.grids["plain"];
+        assert_eq!(grid.rows_data.len(), 2, "row 5 is past the grid");
+        assert!(grid.rows_data[0].cells.is_empty());
+        assert_eq!(grid.rows_data[1].cells.len(), 1);
+        let first = Arc::clone(&grid.rows_data[0]);
+
+        host.set_grid_size("plain", 3, 1);
+        assert_eq!(host.grids["plain"].rows_data.len(), 1, "shrinking drops rows");
+        host.set_grid_size("plain", 3, 3);
+        let grid = &host.grids["plain"];
+        assert_eq!((grid.cols, grid.rows, grid.rows_data.len()), (3, 3, 3));
+        assert!(Arc::ptr_eq(&first, &grid.rows_data[0]), "kept rows are not replaced");
+        assert!(grid.rows_data[2].cells.is_empty(), "grown rows are empty");
+
+        // A source that was never sized has no rows to replace.
+        host.set_grid_rows("unknown", [(0, grid_row("z"))]);
+        assert!(!host.grids.contains_key("unknown"));
+    }
+
+    #[test]
+    fn grid_changes_are_reported_by_poll() {
+        let mut host = grid_host();
+        settle(&mut host);
+        host.set_grid_size("plain", 3, 1);
+        assert!(host.poll(), "a size change is a scene change");
+        assert!(!host.poll());
+        host.set_grid_rows("plain", [(0, grid_row("abc"))]);
+        assert!(host.poll(), "replaced rows are a scene change");
+        assert!(!host.poll());
+        host.set_grid_rows("plain", [(9, grid_row("out"))]);
+        assert!(!host.poll(), "rows out of range change nothing");
+        host.remove_grid("plain");
+        assert!(host.poll());
     }
 
     // The image items of the next frame.

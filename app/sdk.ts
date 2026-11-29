@@ -494,6 +494,7 @@ var OP_CREATE_LIST = 21;
 var OP_SET_FIELD = 22;
 var OP_SET_SPANS = 23;
 var OP_VIRTUAL_LIST = 24;
+var OP_CREATE_TEXT_GRID = 25;
 var CURSOR_CODES: { [k: string]: number | undefined } = {
     default: 0,
     pointer: 1,
@@ -679,6 +680,9 @@ function send(ops: Operation[]): void {
                         break;
                     case "image":
                         emitCreateImage(op.id, op.parent, op.before, n.source, n.style, n.paint);
+                        break;
+                    case "textgrid":
+                        emitCreateTextGrid(op.id, op.parent, op.before, n.source, n.cellWidth, n.cellHeight, n.font, n.style, n.paint, n.press ?? 0);
                         break;
                     case "label":
                         emitCreateLabel(op.id, op.parent, op.before, n.value);
@@ -1539,6 +1543,51 @@ function emitCreateImage(
         node: { kind: "image", source: source, style: style, paint: paint },
     });
 }
+function emitCreateTextGrid(
+    id: number,
+    parent: number | undefined,
+    before: number | undefined,
+    source: string,
+    cellWidth: number,
+    cellHeight: number,
+    font: Font | undefined,
+    style: Style | undefined,
+    paint: Paint | undefined,
+    press: number,
+): void {
+    for (var attempt = 0; attempt < 2; attempt++) {
+        if (cmdPos + 24 > cmdCap) flushCmd();
+        var savedPos = cmdPos;
+        var savedStrs = cmdStrs.length;
+        var srcIdx = pushStr(source);
+        var p = savedPos + 9;
+        var flags = 0;
+        if (font !== undefined) { flags |= 1; p = tryWriteFont(p, font); }
+        if (p >= 0 && style !== undefined) { flags |= 2; p = tryWriteStyle(p, style, 0); }
+        if (p >= 0 && paint !== undefined) { flags |= 4; p = tryWritePaint(p, paint); }
+        if (p >= 0) {
+            cmdU32[savedPos] = OP_CREATE_TEXT_GRID;
+            cmdU32[savedPos + 1] = id;
+            cmdU32[savedPos + 2] = parent === undefined ? 0xffffffff : parent;
+            cmdU32[savedPos + 3] = before === undefined ? 0xffffffff : before;
+            cmdU32[savedPos + 4] = srcIdx;
+            cmdF32[savedPos + 5] = cellWidth;
+            cmdF32[savedPos + 6] = cellHeight;
+            cmdU32[savedPos + 7] = press;
+            cmdU32[savedPos + 8] = flags;
+            cmdPos = p;
+            return;
+        }
+        cmdPos = savedPos;
+        cmdStrs.length = savedStrs;
+        if (p === -2 && savedPos > 0) { flushCmd(); continue; }
+        break;
+    }
+    sendJsonOp({
+        op: "create", id: id, parent: parent, before: before,
+        node: { kind: "textgrid", source: source, cellWidth: cellWidth, cellHeight: cellHeight, font: font, style: style, paint: paint, press: press },
+    });
+}
 function emitCreateLabel(id: number, parent: number | undefined, before: number | undefined, value: number): void {
     if (!isU16(value)) {
         sendJsonOp({ op: "create", id: id, parent: parent, before: before, node: { kind: "label", value: value } });
@@ -2023,6 +2072,37 @@ class ImageElement implements Element {
 /** An image the embedding program supplied by `source` (`Host::set_image`), stretched to its box. */
 function Image(props: ImageProps): Element {
     return new ImageElement(props);
+}
+type TextGridProps = {
+    /** The grid the embedding program fills under this name (`Host::set_grid_rows`). */
+    source: Source<string>;
+    /** Logical size of one cell, in pixels. Finite and above zero. */
+    cellWidth: number;
+    cellHeight: number;
+    font?: Font;
+    style?: Source<Style>;
+    paint?: Source<Paint>;
+    /** A click or tap on the grid. */
+    onPress?: () => void;
+};
+class TextGridElement implements Element {
+    props: TextGridProps;
+    constructor(props: TextGridProps) { this.props = props; }
+    mount(parent: number | undefined, before: number | undefined, created: number[] | null): number {
+        var props = this.props;
+        var id = newId();
+        var source = bindId(props.source, id, emitSetSource);
+        var style = props.style === undefined ? undefined : bindId(props.style, id, emitSetStyle);
+        var paint = props.paint === undefined ? undefined : bindId(props.paint, id, emitSetPaint);
+        var press = props.onPress !== undefined ? register(props.onPress) : 0;
+        emitCreateTextGrid(id, parent, before, source, props.cellWidth, props.cellHeight, props.font, style, paint, press);
+        if (created !== null) created.push(id);
+        return id;
+    }
+}
+/** A grid of monospace cells whose rows the embedding program supplies from Rust under `source`. No children. */
+function TextGrid(props: TextGridProps): Element {
+    return new TextGridElement(props);
 }
 class LabelElement implements Element {
     value: Source<number>;
