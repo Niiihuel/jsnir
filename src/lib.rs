@@ -84,7 +84,7 @@ use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{Receiver, SyncSender, channel, sync_channel},
     },
     thread,
@@ -323,6 +323,9 @@ impl CoalescingLog {
 
 type ListBindings = Vec<(u64, u16)>;
 
+// Wakes the UI thread after the app sends a batch (see `Host::set_waker`).
+type Waker = Box<dyn Fn() + Send + Sync>;
+
 struct Bridge {
     events: SyncSender<Inbox>,
     updates: Receiver<Arc<Batch>>,
@@ -331,6 +334,7 @@ struct Bridge {
     list_replies: Receiver<Result<ListBindings, String>>,
     // Coalescing ordered log: never blocks the UI thread and stays bounded per node between events.
     log: CoalescingLog,
+    wake: Arc<OnceLock<Waker>>,
 }
 /// Most events the UI keeps in flight; the event queue has the same capacity, so `try_send` cannot fail below it.
 const MAX_PENDING: u16 = 64;
@@ -406,6 +410,8 @@ fn spawn_app(
     let (events, rx) = sync_channel::<Inbox>(MAX_PENDING.into());
     let (tx, updates) = sync_channel(MAX_PENDING.into());
     let log = CoalescingLog::default();
+    let wake = Arc::<OnceLock<Waker>>::default();
+    let wake_app = Arc::clone(&wake);
     let entries = log.clone();
     let (report, reports) = channel();
     let (list_reply, list_replies) = channel();
@@ -538,6 +544,9 @@ fn spawn_app(
             if tx.send(batch).is_err() {
                 break;
             }
+            if let Some(wake) = wake_app.get() {
+                wake();
+            }
         }
     });
     let mount = boot.recv().map_err(|_| "app thread failed to start")??;
@@ -549,6 +558,7 @@ fn spawn_app(
             reports,
             list_replies,
             log,
+            wake,
         },
     ))
 }

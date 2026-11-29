@@ -1303,6 +1303,9 @@ pub struct Host {
     pending: u16,
     // Bounded wait budget for `poll()`: lets fast JS replies land in the same frame without holding slow frames.
     wait_budget: Duration,
+    // Bumped by every change that the next frame must draw. `poll` reports it against `polled_version`.
+    scene_version: u64,
+    polled_version: u64,
     sent_at: Option<Instant>,
     layout: Layout,
     // Nodes with a height transition, height variant, or height keyframe animation, tracked incrementally.
@@ -1479,6 +1482,12 @@ impl Host {
         self.wait_budget = budget;
     }
 
+    /// Calls `wake` on the app thread after each batch it sends, so an event loop that sleeps until `next_deadline`
+    /// still runs `poll` when a slow reply lands. Only the first call takes effect.
+    pub fn set_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.bridge.wake.set(Box::new(wake));
+    }
+
     /// Exposes `jsnirRequest(json)` to an embedded app on the default QuickJS-ng engine.
     /// The handler runs on the app thread.
     #[cfg(feature = "engine-quickjs")]
@@ -1572,6 +1581,8 @@ impl Host {
             bridge,
             pending: 0,
             wait_budget,
+            scene_version: 0,
+            polled_version: 0,
             sent_at: None,
             layout: Layout::default(),
             sized_nodes: HashSet::new(),
@@ -1712,6 +1723,7 @@ impl Host {
             if let Some(auto) = &mut list.auto { auto.ready = false; }
         }
         list.edited.extend(changed.iter().filter(|key| list.resident.contains(key)).copied());
+        self.invalidate();
         for key in removed { self.unbind_virtual_row(id, key); }
         true
     }
@@ -1746,6 +1758,7 @@ impl Host {
                 self.detach_virtual_row(row);
             }
         }
+        self.invalidate();
         let entry = self.virtual_lists.entry(node).or_default();
         *entry = (
             generation,
@@ -1789,6 +1802,7 @@ impl Host {
             return false;
         };
         auto.requested = Some(offset);
+        self.invalidate();
         true
     }
 
@@ -1816,6 +1830,7 @@ impl Host {
         }
         list.bindings.insert(key, row);
         self.bound_rows.insert(row, (id.node, key));
+        self.invalidate();
         self.layout.attach_row(&self.tree, row);
         true
     }
@@ -1828,6 +1843,7 @@ impl Host {
         else {
             return false;
         };
+        self.invalidate();
         self.detach_virtual_row(row);
         true
     }
@@ -1933,6 +1949,7 @@ impl Host {
             return false;
         }
         list.follow_tail = matches!(offset, ListOffset::Tail);
+        self.invalidate();
         true
     }
 
@@ -1981,6 +1998,7 @@ impl Host {
             }
             self.unbind_virtual_row(id, key);
         }
+        self.invalidate();
         true
     }
 
@@ -2149,12 +2167,34 @@ impl Host {
         self.clock.elapsed().as_secs_f64() * 1e3
     }
 
-    /// Whether events are waiting for an answer from the app, or timers are due: keep polling.
+    /// Whether work is pending: an answer is awaited, a timer is queued, or events wait in the backlog. This is not a
+    /// request to draw; `poll`'s result and `next_deadline` say when a frame is needed.
     pub fn busy(&self) -> bool {
         self.pending > 0
             || !self.timers.is_empty()
             || !self.backlog.is_empty()
             || self.pending_drag_move.is_some()
+    }
+
+    /// The earliest moment `poll` must run again without new input: the nearest timer, or the `wait_budget` deadline of
+    /// an in-flight request. `None` when nothing is pending. A caret does not blink here, so it adds no deadline.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let timer = self
+            .timers
+            .iter()
+            .map(|(at, _)| *at)
+            .reduce(f64::min)
+            .map(|at| self.clock + Duration::from_secs_f64(at.max(0.) / 1e3));
+        let reply = self
+            .sent_at
+            .filter(|_| self.pending > 0 && !self.wait_budget.is_zero())
+            .map(|sent| sent + self.wait_budget);
+        [timer, reply].into_iter().flatten().min()
+    }
+
+    // Marks the scene as changed, so the next `poll` reports it. Call it at every change a frame would draw.
+    fn invalidate(&mut self) {
+        self.scene_version += 1;
     }
 
     fn has_inflight_reload(&self) -> bool {
@@ -2271,6 +2311,7 @@ impl Host {
     /// Enables showing reload errors automatically in the native error overlay.
     pub fn enable_dev_overlay(&mut self, enabled: bool) {
         self.dev_overlay_enabled = enabled;
+        self.invalidate();
         if !enabled {
             self.dev_error = None;
         }
@@ -2279,6 +2320,7 @@ impl Host {
     /// Shows or clears the native development error overlay above the app.
     pub fn set_dev_error(&mut self, error: Option<DevError>) {
         self.dev_error = error;
+        self.invalidate();
     }
 
     /// The currently displayed development error overlay, if any.
@@ -2294,6 +2336,7 @@ impl Host {
     /// Turns reduced motion on or off. While it is on, infinite keyframe animations do not run.
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
+        self.invalidate();
     }
 
     /// Sets the pixels that a `Node::Image` with this `source` draws. `rgba` is straight RGBA8, `size` in pixels.
@@ -2311,6 +2354,7 @@ impl Host {
             generation: self.image_generation,
         };
         self.images.insert(source, image);
+        self.invalidate();
     }
 
     /// Loads a TTF or OTF font, which text can then name with `Font.family`. Text on screen switches to it.
@@ -2327,6 +2371,7 @@ impl Host {
 
     // Text measured or drawn with the old fonts is stale: measure it again, and let backends drop their bitmaps.
     fn fonts_changed(&mut self) {
+        self.invalidate();
         self.font_epoch += 1;
         self.editor.fonts_changed();
         self.editor_key = None;
@@ -2352,12 +2397,14 @@ impl Host {
     /// Stops drawing the image with this `source`; nodes that name it draw nothing.
     pub fn remove_image(&mut self, source: &str) {
         self.images.remove(source);
+        self.invalidate();
     }
 
     /// Fires due timers and applies the batches that arrived. When an event was just sent within
     /// `wait_budget` (default 800 µs), waits up to that deadline so fast JS answers land in the current frame
     /// without delaying frames when JS is slow.
-    pub fn poll(&mut self) {
+    /// Returns whether anything that changes the next frame happened since the previous call.
+    pub fn poll(&mut self) -> bool {
         let now = self.now();
         let guards = &self.callback_guards;
         let (due, waiting): (Vec<_>, Vec<_>) = self
@@ -2421,10 +2468,14 @@ impl Host {
             self.sent_at = None;
         }
         self.flush_drag_move();
+        let changed = self.scene_version != self.polled_version;
+        self.polled_version = self.scene_version;
+        changed
     }
 
     // Applies the batch of a reload. The old tree's native state is kept only if the new code loaded and `preserve_state` is true.
     fn receive_reload(&mut self, batch: Arc<Batch>, preserve_state: bool) {
+        self.invalidate();
         // The app sends the outcome before the batch that carries it.
         let outcome = self
             .bridge
@@ -2707,12 +2758,17 @@ impl Host {
             });
         }
         drop(exit_paint_override);
+        // An empty batch changes nothing on screen, so it does not count as a scene change.
+        let changed = !batch.ops.is_empty();
         let result = self.tree.apply_shared(batch);
         // The answer goes first: whatever the UI publishes next depends on this batch.
         let _ = self.bridge.log.send(Log::Answer(result.is_ok()));
         if let Err(e) = result {
             eprintln!("batch rejected ({e})");
             return false;
+        }
+        if changed {
+            self.invalidate();
         }
         if !exit_plans.is_empty() {
             let now = self.now();
@@ -3013,6 +3069,7 @@ impl Host {
         let Some((id, next)) = self.scroll_step(delta_y, false) else {
             return false;
         };
+        self.invalidate();
         match next {
             WheelOffset::Legacy(next) => {
                 self.motion.release(id, Channel::Scroll);
@@ -3031,6 +3088,7 @@ impl Host {
         let Some((id, next)) = self.scroll_step(delta_y, true) else {
             return false;
         };
+        self.invalidate();
         let now = self.now();
         self.hover_frozen_until = now + SCROLL_HOVER_IDLE_MS;
         let next = match next {
@@ -3336,6 +3394,7 @@ impl Host {
             let offset = share * s.max;
             self.motion.release(id, Channel::Scroll);
             self.scroll.insert(id, offset);
+            self.invalidate();
         }
         if let (Some(id), Some(p)) = (self.focused, point)
             && self.pressed.is_none()
@@ -3354,6 +3413,7 @@ impl Host {
     /// Primary button pressed. `select` comes from the click count (word, all) and modifiers.
     pub fn pointer_down(&mut self, select: PointSelection) {
         let Some(point) = self.pointer else { return };
+        self.invalidate();
         self.finish_node_drag(false);
         self.dismiss_outside(point);
         self.pressed_groups = self.hovered_groups.clone();
@@ -3402,6 +3462,7 @@ impl Host {
 
     /// Primary button released: a press that ends on the same node is a click.
     pub fn pointer_up(&mut self) {
+        self.invalidate();
         self.editor_dragging = false;
         self.drag = None;
         self.pressed_groups.clear();
@@ -3425,6 +3486,7 @@ impl Host {
 
     /// Cancels any active pointer press or drag (e.g. when the window loses focus).
     pub fn pointer_cancel(&mut self) {
+        self.invalidate();
         self.editor_dragging = false;
         self.drag = None;
         self.pressed = None;
@@ -3470,6 +3532,7 @@ impl Host {
 
     /// Escape was pressed: dismisses the development error overlay if shown, otherwise asks every box with a `dismiss` callback to close.
     pub fn escape(&mut self) {
+        self.invalidate();
         if self.dev_error.take().is_some() {
             return;
         }
@@ -3590,6 +3653,7 @@ impl Host {
                 active: None,
             }]);
         }
+        self.invalidate();
         self.focused = id;
         self.sequential_focus_start = id;
         let next_is_input = matches!(
@@ -3835,6 +3899,9 @@ impl Host {
             }
             anc = self.tree.parent(a);
         }
+        if changed {
+            self.invalidate();
+        }
         changed
     }
 
@@ -3884,6 +3951,7 @@ impl Host {
         if self.editor.composing() {
             self.ime_interrupt_pending = true;
         }
+        self.invalidate();
         self.editor.set_selection(sel);
         self.ime_revision += 1;
         self.ime_change_cause = ImeChangeCause::Other;
@@ -3911,6 +3979,7 @@ impl Host {
             if let Some(auto) = &mut vlist.auto {
                 auto.requested = Some(ListOffset::Pixels(next));
             }
+            self.invalidate();
             return true;
         }
         if !self
@@ -3934,6 +4003,7 @@ impl Host {
         if (next - current).abs() < 0.5 {
             return false;
         }
+        self.invalidate();
         self.motion.release(id, Channel::Scroll);
         self.scroll.insert(id, next);
         true
@@ -3953,6 +4023,7 @@ impl Host {
             if let Some(auto) = &mut vlist.auto {
                 auto.requested = Some(ListOffset::Pixels(next));
             }
+            self.invalidate();
             return true;
         }
         if !self
@@ -3968,6 +4039,7 @@ impl Host {
         let content = self.layout.content_height(id);
         let max = (content - view).max(0.);
         let next = offset.clamp(0., max);
+        self.invalidate();
         self.motion.release(id, Channel::Scroll);
         self.scroll.insert(id, next);
         true
@@ -4040,6 +4112,7 @@ impl Host {
         let Some(id) = self.focused_input() else {
             return output;
         };
+        self.invalidate();
         let composing = self.editor.composing()
             || events.iter().any(|e| match e {
                 EditorEvent::Commit(_) => true,
@@ -4202,6 +4275,7 @@ impl Host {
 
     /// Forget uploaded images (the backend lost its surface).
     pub fn reset_images(&mut self) {
+        self.invalidate();
         self.editor_key = None;
     }
 
@@ -4324,6 +4398,7 @@ impl Host {
     }
 
     fn fail_list(&mut self, error: String) {
+        self.invalidate();
         self.list_error = Some(error);
         self.backlog.clear();
         self.timers.clear();
@@ -4927,6 +5002,9 @@ impl Host {
             let changed = hovered != self.hovered || groups != self.hovered_groups;
             self.hovered = hovered;
             self.hovered_groups = groups;
+            if changed {
+                self.invalidate();
+            }
             return changed;
         }
         let boxes: Vec<u16> = if self.pointer.is_none() {
@@ -4961,6 +5039,9 @@ impl Host {
         }
         for id in left {
             self.hover_event(id, "0");
+        }
+        if changed {
+            self.invalidate();
         }
         changed
     }
@@ -11870,5 +11951,135 @@ mount(ResizeApp);
         assert_eq!(leaving[0].0, [0., 0., 100., 100.]);
         let (f, _) = host.render(400., 200., 1., 4096, start + 400.);
         assert!(backdrops(&f).is_empty());
+    }
+
+    // Waits until the app has answered every event sent so far; returns whether any answer changed the scene.
+    fn drain_replies(host: &mut Host) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut changed = false;
+        while host.pending > 0 {
+            assert!(Instant::now() < deadline, "the app did not answer");
+            changed |= host.poll();
+            std::thread::yield_now();
+        }
+        changed
+    }
+
+    // Moves the clock back without sleeping, so a timer due in 500 ms is already due.
+    fn advance_clock(host: &mut Host, by: Duration) {
+        host.clock = host.clock.checked_sub(by).expect("the clock can move back");
+    }
+
+    const TIMER_APP: &str = r#"
+        function jsnirMount() {
+            jsnir.batch(JSON.stringify({ ops: [
+                { op: 'create', id: 1, node: { kind: 'column' } },
+                { op: 'after', ms: 500, callback: 7 }
+            ] }));
+        }
+        function jsnirEvent(_, text) {
+            jsnir.batch(JSON.stringify({ ops: [
+                { op: 'create', id: 2, parent: 1, node: { kind: 'text', text: 'later' } }
+            ] }));
+        }
+    "#;
+
+    #[test]
+    fn a_timer_reports_its_deadline_and_stays_quiet_until_it_fires() {
+        let mut host = Host::new(TIMER_APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.poll();
+        let before = Instant::now();
+        let deadline = host.next_deadline().expect("the timer is pending");
+        let until = deadline.saturating_duration_since(before);
+        assert!(
+            until > Duration::from_millis(450) && until <= Duration::from_millis(500),
+            "the 500 ms timer is due in {until:?}"
+        );
+        assert!(!host.poll(), "nothing changed before the timer fires");
+        advance_clock(&mut host, Duration::from_millis(600));
+        let changed = host.poll() | drain_replies(&mut host);
+        assert!(changed, "the callback's batch changes the scene");
+        assert!(!host.poll(), "the change is reported once");
+        assert!(texts(&host).contains(&"later".into()));
+        assert_eq!(host.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_timer_whose_callback_changes_nothing_reports_no_change() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [
+                    { op: 'create', id: 1, node: { kind: 'column' } },
+                    { op: 'after', ms: 500, callback: 7 }
+                ] }));
+            }
+            function jsnirEvent(_, text) { jsnir.batch('{"ops":[]}'); }
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.poll();
+        advance_clock(&mut host, Duration::from_millis(600));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut changed = false;
+        while !host.timers.is_empty() || host.pending > 0 {
+            assert!(Instant::now() < deadline, "the timer did not fire");
+            changed |= host.poll();
+            std::thread::yield_now();
+        }
+        assert!(!changed, "an empty batch is not a scene change");
+        assert!(!host.poll());
+    }
+
+    #[test]
+    fn a_pointer_move_that_changes_hover_is_reported_by_the_next_poll() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [
+                    { op: 'create', id: 1, node: { kind: 'column' } },
+                    { op: 'create', id: 2, parent: 1, node: { kind: 'box', style: { width: 100, height: 100 }, press: 9 } }
+                ] }));
+            }
+            function jsnirEvent(_, text) {}
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.frame(200., 200., 1., 4096);
+        host.poll();
+        assert!(!host.poll());
+        host.pointer_move(Some([50., 50.]));
+        assert_eq!(host.hovered, Some(2));
+        assert!(host.poll(), "the hover change is a scene change");
+        assert!(!host.poll());
+        host.pointer_move(Some([60., 60.]));
+        assert!(!host.poll(), "moving inside the same box changes nothing");
+    }
+
+    #[test]
+    fn nothing_pending_means_no_deadline() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [{ op: 'create', id: 1, node: { kind: 'column' } }] }));
+            }
+            function jsnirEvent(_, text) {}
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.poll();
+        assert_eq!(host.next_deadline(), None);
+        assert!(!host.busy());
+    }
+
+    #[test]
+    fn a_reply_calls_the_waker_so_a_sleeping_loop_wakes_up() {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut host = Host::new(TIMER_APP.into(), "{}".into(), TextEngine::default());
+        host.set_waker(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        host.push(r#"{"ops":[]}"#.into());
+        drain_replies(&mut host);
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 }

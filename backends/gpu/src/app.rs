@@ -566,11 +566,14 @@ impl ApplicationHandler<AppEvent> for AppWindow {
             self.wake = None;
             self.request_redraw();
         }
-        // While the app owes answers or timers are pending, look again soon.
-        if self.wake.is_none() && self.host.busy() {
-            self.wake = Some(now + Duration::from_millis(4));
+        // Applies due timers and answers that arrived; draws only when the scene changed.
+        if self.host.poll() {
+            self.request_redraw();
         }
-        events.set_control_flow(self.wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        // Sleeps until the host's next timer or in-flight reply, or the next app batch wakes the loop.
+        let host_wake = self.host.next_deadline();
+        let wake = [self.wake, host_wake].into_iter().flatten().min();
+        events.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -611,6 +614,10 @@ pub fn open(
     }
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let waker = proxy.clone();
+    host.set_waker(move || {
+        let _ = waker.send_event(AppEvent::Pusher);
+    });
     host.poll();
     if focus {
         host.focus_first_input();
@@ -630,6 +637,10 @@ pub fn open_with(
 ) -> Result<()> {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let waker = proxy.clone();
+    host.set_waker(move || {
+        let _ = waker.send_event(AppEvent::Pusher);
+    });
     let (tx, inbox) = channel();
     let shared = Arc::<Shared>::default();
     start(Pusher {
