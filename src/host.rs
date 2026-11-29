@@ -179,14 +179,60 @@ pub enum Item {
     },
 }
 
-/// Pixels set with `Host::set_image`. Straight RGBA8, shared, so a frame copies no pixels.
+/// The byte order of a dynamic image's pixels. Both are premultiplied; `Bgra8` is what browsers and capture APIs produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    Bgra8,
+}
+
+/// Pixels set with `Host::set_image` (straight RGBA8) or `Host::create_dynamic_image` (its `format`, premultiplied).
+/// Shared, so a frame copies no pixels.
 #[derive(Debug, Clone)]
 pub struct ImageData {
     pub rgba: Arc<[u8]>,
     pub size: [u32; 2],
-    /// Changes with every `set_image`, so a backend that caches by it uploads a replaced image again.
+    /// Changes with every `set_image` and `create_dynamic_image`, never with an update: a backend that caches by it
+    /// keeps one texture per dynamic image and catches it up to `seq`.
     pub generation: u64,
+    pub format: PixelFormat,
+    dynamic: bool,
+    /// Updates applied so far (0 for a static image). `rgba` holds the pixels at this `seq`.
+    pub seq: u64,
+    /// The oldest update before `regions`: `regions` covers `(base_seq, seq]`. A view that applied an older update
+    /// than this one cannot catch up from `regions` and writes `rgba` whole.
+    pub base_seq: u64,
+    /// The rectangles of the updates `(base_seq, seq]`, in order. Their pixels are in `rgba`.
+    pub regions: Arc<[ImageRegion]>,
 }
+
+impl ImageData {
+    /// Whether `Host::create_dynamic_image` made it, so its updates are numbered by `seq`.
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// The pixels of `rect` (`[x, y, w, h]`, in the image's format), copied out of `rgba` row by row.
+    pub fn region_pixels(&self, rect: [u32; 4]) -> Vec<u8> {
+        let [x, y, w, h] = rect;
+        let row = self.size[0] as usize * 4;
+        let (x, w) = (x as usize * 4, w as usize * 4);
+        (y as usize..(y + h) as usize)
+            .flat_map(|y| &self.rgba[y * row + x..y * row + x + w])
+            .copied()
+            .collect()
+    }
+}
+
+/// The rectangle `[x, y, w, h]` that update `seq` of a dynamic image changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRegion {
+    pub seq: u64,
+    pub rect: [u32; 4],
+}
+
+// Updates whose rectangles a dynamic image keeps. A view further behind than these writes the whole image.
+const DYNAMIC_HISTORY: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ShadowSpec {
@@ -2369,9 +2415,96 @@ impl Host {
             rgba: rgba.into(),
             size,
             generation: self.image_generation,
+            format: PixelFormat::Rgba8,
+            dynamic: false,
+            seq: 0,
+            base_seq: 0,
+            regions: Vec::new().into(),
         };
         self.images.insert(source, image);
         self.invalidate();
+    }
+
+    /// Creates a transparent image of `size` pixels that `update_dynamic_image` changes in place. A `Node::Image`
+    /// with this `source` draws it. Creating again replaces it, with a new texture and no old updates. Its pixels
+    /// are used as they are: premultiplied alpha, so opaque sources need nothing special.
+    pub fn create_dynamic_image(&mut self, source: String, size: [u32; 2], format: PixelFormat) {
+        assert!(
+            size[0] > 0 && size[1] > 0,
+            "a dynamic image needs pixels: {size:?}"
+        );
+        self.image_generation += 1;
+        let image = ImageData {
+            rgba: vec![0; 4 * size[0] as usize * size[1] as usize].into(),
+            size,
+            generation: self.image_generation,
+            format,
+            dynamic: true,
+            seq: 0,
+            base_seq: 0,
+            regions: Vec::new().into(),
+        };
+        self.images.insert(source, image);
+        self.invalidate();
+    }
+
+    /// Copies `pixels` (tightly packed, `rect` = `[x, y, w, h]` in the image's format) into `rect` of the dynamic
+    /// image `source`. The next frame writes them into its texture, in call order. Nothing is applied on error.
+    pub fn update_dynamic_image(
+        &mut self,
+        source: &str,
+        rect: [u32; 4],
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        let image = self
+            .images
+            .get_mut(source)
+            .filter(|image| image.is_dynamic())
+            .ok_or_else(|| format!("no dynamic image named {source:?}"))?;
+        let [x, y, w, h] = rect;
+        let [width, height] = image.size;
+        if x as u64 + w as u64 > width as u64 || y as u64 + h as u64 > height as u64 {
+            return Err(format!(
+                "{rect:?} is outside the {width}x{height} image {source:?}"
+            ));
+        }
+        if pixels.len() != 4 * w as usize * h as usize {
+            let needed = 4 * w as usize * h as usize;
+            return Err(format!(
+                "{rect:?} needs {needed} bytes, got {}",
+                pixels.len()
+            ));
+        }
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        // The pixels land in `rgba` now, so a frame copies rectangles out of it and the image is never stale.
+        if Arc::get_mut(&mut image.rgba).is_none() {
+            image.rgba = image.rgba.as_ref().into();
+        }
+        let shadow = Arc::get_mut(&mut image.rgba).expect("unshared after the copy above");
+        let (row, span) = (4 * width as usize, 4 * w as usize);
+        for (i, src) in pixels.chunks_exact(span).enumerate() {
+            let at = (y as usize + i) * row + 4 * x as usize;
+            shadow[at..at + span].copy_from_slice(src);
+        }
+        image.seq += 1;
+        let mut history = image.regions.to_vec();
+        history.push(ImageRegion {
+            seq: image.seq,
+            rect,
+        });
+        let area: u64 = history.iter().map(|r| r.rect[2] as u64 * r.rect[3] as u64).sum();
+        if area > width as u64 * height as u64 {
+            // Past the image's area, the rectangles cost more than the whole image: keep none.
+            history.clear();
+            image.base_seq = image.seq;
+        } else if history.len() > DYNAMIC_HISTORY {
+            image.base_seq = history.remove(0).seq;
+        }
+        image.regions = history.into();
+        self.invalidate();
+        Ok(())
     }
 
     /// Loads a TTF or OTF font, which text can then name with `Font.family`. Text on screen switches to it.
@@ -7509,6 +7642,111 @@ mod tests {
         assert!(image.generation > generation);
         host.remove_image("a");
         assert!(images(&mut host).is_empty());
+    }
+
+    // The dynamic image the next frame draws, as a backend sees it.
+    fn dynamic_frame(host: &mut Host) -> ImageData {
+        let items = images(host);
+        let [Item::Image { image, .. }] = &items[..] else {
+            panic!("expected one image item")
+        };
+        image.clone()
+    }
+
+    #[test]
+    fn dynamic_updates_number_their_regions_and_keep_the_texture() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Bgra8);
+        let created = dynamic_frame(&mut host);
+        assert_eq!((created.seq, created.base_seq), (0, 0));
+        assert!(created.regions.is_empty());
+
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[1, 2, 3, 4]).unwrap();
+        host.update_dynamic_image("a", [1, 1, 1, 1], &[5, 6, 7, 8]).unwrap();
+        let image = dynamic_frame(&mut host);
+        assert_eq!(image.generation, created.generation, "the texture is the same");
+        assert_eq!(image.seq, 2);
+        assert_eq!(
+            image.regions.as_ref(),
+            [
+                ImageRegion { seq: 1, rect: [0, 0, 1, 1] },
+                ImageRegion { seq: 2, rect: [1, 1, 1, 1] },
+            ]
+        );
+        assert_eq!(image.region_pixels([1, 1, 1, 1]), vec![5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn frames_consume_no_dynamic_updates() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[1; 4]).unwrap();
+        let first = dynamic_frame(&mut host);
+        let second = dynamic_frame(&mut host);
+        assert_eq!((first.seq, second.seq), (1, 1));
+        assert_eq!(first.regions, second.regions);
+        assert_eq!(second.regions.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_dynamic_update_errors_and_applies_nothing() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        assert!(host.update_dynamic_image("a", [1, 1, 2, 1], &[0; 8]).is_err());
+        assert!(host.update_dynamic_image("a", [0, 0, 1, 1], &[0; 3]).is_err());
+        assert!(host.update_dynamic_image("missing", [0, 0, 1, 1], &[0; 4]).is_err());
+        let image = dynamic_frame(&mut host);
+        assert_eq!((image.seq, image.regions.len()), (0, 0));
+        assert!(image.rgba.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn dynamic_updates_collapse_into_a_whole_image_past_its_area() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[9; 4]).unwrap();
+        host.update_dynamic_image("a", [0, 1, 2, 1], &[8; 8]).unwrap();
+        // Five pixels changed in a 2x2 image: no rectangles are kept, only the whole image from here on.
+        host.update_dynamic_image("a", [0, 0, 2, 1], &[7; 8]).unwrap();
+        let image = dynamic_frame(&mut host);
+        assert_eq!((image.seq, image.base_seq), (3, 3));
+        assert!(image.regions.is_empty());
+        assert_eq!(&image.rgba[..], [[7u8; 8].as_slice(), [8u8; 8].as_slice()].concat());
+    }
+
+    #[test]
+    fn the_oldest_updates_are_pruned_and_their_base_moves() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [4, 4], PixelFormat::Rgba8);
+        for i in 0..10u32 {
+            host.update_dynamic_image("a", [i % 4, i / 4, 1, 1], &[i as u8, 0, 0, 255])
+                .unwrap();
+        }
+        let image = dynamic_frame(&mut host);
+        assert_eq!((image.seq, image.base_seq), (10, 2));
+        let seqs: Vec<u64> = image.regions.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (3..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn recreating_a_dynamic_image_starts_a_new_history() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        let old = dynamic_frame(&mut host);
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[1; 4]).unwrap();
+        host.create_dynamic_image("a".into(), [4, 4], PixelFormat::Rgba8);
+        let new = dynamic_frame(&mut host);
+        assert_ne!(new.generation, old.generation);
+        assert_eq!((new.seq, new.base_seq, new.size), (0, 0, [4, 4]));
+        assert!(new.regions.is_empty());
+        assert!(host.update_dynamic_image("a", [0, 0, 2, 2], &[0; 16]).is_ok());
+        assert!(host.update_dynamic_image("a", [3, 3, 2, 2], &[0; 16]).is_err());
     }
 
     #[test]

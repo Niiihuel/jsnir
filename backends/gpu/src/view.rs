@@ -105,12 +105,22 @@ struct CacheEntry {
     atlas_epoch: Option<u64>,
 }
 
+// The texture of a dynamic image, kept while frames draw it, and the update (`seq`) it shows.
+struct DynamicEntry {
+    texture: wgpu::Texture,
+    image: Image,
+    last_used: u64,
+    seq: u64,
+}
+
 #[derive(Default)]
 pub struct View {
     texts: HashMap<TextKey, CacheEntry>,
     icons: HashMap<IconKey, CacheEntry>,
     // App images and masks keyed directly by their generation (`(image, last_used_frame)`).
     images: HashMap<u64, (Image, u64)>,
+    // Dynamic images, keyed by their generation (the texture's identity).
+    dynamic: HashMap<u64, DynamicEntry>,
     // The focused field's text bitmap and the key it was made for; no image while the field is empty.
     editor: Option<(EditorBitmapKey, Option<Image>)>,
     // The host's font epoch when the bitmaps were made.
@@ -136,6 +146,7 @@ impl View {
         self.texts.clear();
         self.icons.clear();
         self.images.clear();
+        self.dynamic.clear();
         self.editor = None;
         self.atlas_epoch = 0;
         self.atlas_needs_clear = false;
@@ -144,6 +155,9 @@ impl View {
 
     // The GPU image of an app image, uploaded the first time a frame uses its generation.
     fn image(&mut self, renderer: &Renderer, image: &ImageData) -> Image {
+        if image.is_dynamic() {
+            return self.dynamic_image(renderer, image);
+        }
         let frame_id = self.frame_id;
         if let Some((cached, last_used)) = self.images.get_mut(&image.generation) {
             *last_used = frame_id;
@@ -154,6 +168,44 @@ impl View {
         self.images
             .insert(image.generation, (uploaded.clone(), frame_id));
         uploaded
+    }
+
+    // A dynamic image's texture, made the first time a frame draws its generation, then caught up to the image's `seq`.
+    // A view that applied an update older than `base_seq` cannot replay the rectangles and writes the whole image;
+    // any other view writes the rectangles it is missing, from the image's pixels at its `seq`.
+    fn dynamic_image(&mut self, renderer: &Renderer, image: &ImageData) -> Image {
+        let frame_id = self.frame_id;
+        let [w, h] = image.size;
+        if !self.dynamic.contains_key(&image.generation) {
+            let (texture, made) = renderer.dynamic_image(image.size, image.format);
+            renderer.write_dynamic(&texture, [0, 0, w, h], &image.rgba);
+            self.dynamic.insert(
+                image.generation,
+                DynamicEntry {
+                    texture,
+                    image: made,
+                    last_used: frame_id,
+                    seq: image.seq,
+                },
+            );
+        }
+        let entry = self
+            .dynamic
+            .get_mut(&image.generation)
+            .expect("inserted above");
+        entry.last_used = frame_id;
+        if image.seq > entry.seq {
+            if entry.seq >= image.base_seq {
+                for region in image.regions.iter().filter(|r| r.seq > entry.seq) {
+                    let pixels = image.region_pixels(region.rect);
+                    renderer.write_dynamic(&entry.texture, region.rect, &pixels);
+                }
+            } else {
+                renderer.write_dynamic(&entry.texture, [0, 0, w, h], &image.rgba);
+            }
+            entry.seq = image.seq;
+        }
+        entry.image.clone()
     }
 
     fn mask(&mut self, renderer: &Renderer, mask: Option<(ImageData, Rect)>) -> Option<(Image, Rect)> {
@@ -574,6 +626,8 @@ impl View {
         if !self.images.is_empty() {
             self.images.retain(|_, (_, last)| *last == frame_id);
         }
+        // A dynamic image not drawn this frame loses its texture; the host then sends it whole when it returns.
+        self.dynamic.retain(|_, entry| entry.last_used == frame_id);
         if self.standalone_count > 0 {
             let mut standalone = 0usize;
             self.texts.retain(|_, e| {
@@ -617,4 +671,149 @@ fn one_to_one(rect: Rect, size: [u32; 2], scale: f32) -> Option<Rect> {
     }
     let [x, y] = snap([x, y], scale);
     Some([x, y, size[0] as f32 / scale, size[1] as f32 / scale])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jsnir::{host::PixelFormat, text::TextEngine};
+    use std::time::{Duration, Instant};
+
+    const WHITE: [u8; 4] = [255; 4];
+
+    fn renderer() -> Renderer {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+            .expect("a GPU adapter");
+        Renderer::new(&adapter, wgpu::TextureFormat::Rgba8Unorm).expect("a renderer")
+    }
+
+    // Runs the app until it has mounted and gone quiet.
+    fn mounted(host: &mut Host) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut quiet = 0;
+        while quiet < 3 {
+            assert!(Instant::now() < deadline, "the app did not settle");
+            host.poll();
+            let frame = host.frame(640., 560., 1., 4096);
+            quiet = if frame.animating || host.busy() {
+                0
+            } else {
+                quiet + 1
+            };
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn image_of(items: &[Item]) -> ImageData {
+        items
+            .iter()
+            .find_map(|item| match item {
+                Item::Image { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+            .expect("the image")
+    }
+
+    // Draws the next host frame with `view`. Returns the image as the host sent it.
+    fn draw(view: &mut View, host: &mut Host, renderer: &mut Renderer) -> ImageData {
+        let frame = host.frame(640., 560., 1., 4096);
+        let image = image_of(&frame.items);
+        view.draws(host, renderer, frame.items, 1.);
+        image
+    }
+
+    // The color channels of the texture `view` holds for `image`, read back over black: transparent pixels show
+    // as black, so alpha is left out and compared with the host's color channels.
+    fn texels(view: &View, renderer: &mut Renderer, image: &ImageData) -> Vec<u8> {
+        let [w, h] = image.size;
+        let entry = &view.dynamic[&image.generation];
+        let rect = [0., 0., w as f32, h as f32];
+        let draws = [Draw::image_in(&entry.image, rect, [0.; 4], rect, WHITE)];
+        let (stride, bytes) = renderer.read(image.size, 1., &draws).unwrap();
+        bytes
+            .chunks(stride)
+            .flat_map(|row| {
+                row[..w as usize * 4]
+                    .chunks(4)
+                    .flat_map(|px| px[..3].to_vec())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn colors(image: &ImageData) -> Vec<u8> {
+        image.rgba.chunks(4).flat_map(|px| px[..3].to_vec()).collect()
+    }
+
+    fn host_with_image(size: [u32; 2]) -> Host {
+        let mut host = Host::new(jsnir::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        mounted(&mut host);
+        host.create_dynamic_image("a".into(), size, PixelFormat::Rgba8);
+        host
+    }
+
+    #[test]
+    fn views_that_skip_frames_all_end_on_the_host_pixels() {
+        let mut host = host_with_image([4, 4]);
+        let mut renderer = renderer();
+        let (mut one, mut two, mut three) = (View::default(), View::default(), View::default());
+        draw(&mut one, &mut host, &mut renderer);
+        draw(&mut three, &mut host, &mut renderer);
+
+        host.update_dynamic_image("a", [0, 0, 2, 2], &[1, 2, 3, 255].repeat(4))
+            .unwrap();
+        draw(&mut one, &mut host, &mut renderer);
+        draw(&mut three, &mut host, &mut renderer);
+
+        host.update_dynamic_image("a", [2, 2, 2, 2], &[9, 8, 7, 255].repeat(4))
+            .unwrap();
+        let image = draw(&mut one, &mut host, &mut renderer);
+        // `two` never drew update A: it catches up from nothing, and `three` replays only update B.
+        let two_image = draw(&mut two, &mut host, &mut renderer);
+        let three_image = draw(&mut three, &mut host, &mut renderer);
+        assert_eq!(image.seq, 2);
+        assert_eq!(image.rgba[..4], [1, 2, 3, 255]);
+        for (view, image) in [(&one, &image), (&two, &two_image), (&three, &three_image)] {
+            assert_eq!(texels(view, &mut renderer, image), colors(image));
+        }
+    }
+
+    #[test]
+    fn calling_frame_twice_without_drawing_loses_no_update() {
+        let mut host = host_with_image([4, 4]);
+        let mut renderer = renderer();
+        let mut view = View::default();
+        draw(&mut view, &mut host, &mut renderer);
+        host.update_dynamic_image("a", [1, 1, 2, 2], &[5, 6, 7, 255].repeat(4))
+            .unwrap();
+        // A frame that is computed and dropped, then the next one, which is drawn.
+        let _dropped = host.frame(640., 560., 1., 4096);
+        let image = draw(&mut view, &mut host, &mut renderer);
+        assert_eq!(texels(&view, &mut renderer, &image), colors(&image));
+    }
+
+    #[test]
+    fn a_view_behind_the_pruned_history_writes_the_whole_image() {
+        let mut host = host_with_image([4, 4]);
+        let mut renderer = renderer();
+        let (mut far, mut near) = (View::default(), View::default());
+        draw(&mut far, &mut host, &mut renderer);
+        for i in 0..10u32 {
+            host.update_dynamic_image("a", [i % 4, i / 4, 1, 1], &[i as u8, 0, 0, 255])
+                .unwrap();
+            if i == 1 {
+                draw(&mut near, &mut host, &mut renderer);
+            }
+        }
+        let image = draw(&mut far, &mut host, &mut renderer);
+        assert_eq!((image.seq, image.base_seq), (10, 2));
+        // `far` shows seq 0 < base 2: it cannot replay what was pruned, so it writes everything.
+        assert_eq!(texels(&far, &mut renderer, &image), colors(&image));
+        assert_eq!(far.dynamic[&image.generation].seq, 10);
+        // `near` shows seq 2 = base: the kept rectangles are enough.
+        let image = draw(&mut near, &mut host, &mut renderer);
+        assert_eq!(texels(&near, &mut renderer, &image), colors(&image));
+    }
 }

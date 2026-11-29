@@ -9,7 +9,7 @@ use crate::{
 };
 use jsnir::{
     editor::EditorEvent,
-    host::{Cursor, DevError, Host},
+    host::{Cursor, DevError, Host, PixelFormat},
 };
 use std::{
     path::{Path, PathBuf},
@@ -517,6 +517,20 @@ impl ApplicationHandler<AppEvent> for AppWindow {
                 Message::PushKeyed { key, text } => self.host.push_keyed(key, text),
                 Message::Image { source, rgba, size } => self.host.set_image(source, rgba, size),
                 Message::RemoveImage(source) => self.host.remove_image(&source),
+                Message::CreateDynamicImage {
+                    source,
+                    size,
+                    format,
+                } => self.host.create_dynamic_image(source, size, format),
+                Message::UpdateDynamicImage {
+                    source,
+                    rect,
+                    pixels,
+                } => {
+                    if let Err(error) = self.host.update_dynamic_image(&source, rect, &pixels) {
+                        eprintln!("jsnir: dynamic image update rejected: {error}");
+                    }
+                }
                 Message::Font(bytes) => self.host.add_font(bytes),
                 Message::DefaultFamily(family) => self.host.set_default_family(family),
                 Message::ReducedMotion(on) => self.host.set_reduced_motion(on),
@@ -669,6 +683,17 @@ enum Message {
         size: [u32; 2],
     },
     RemoveImage(String),
+    CreateDynamicImage {
+        source: String,
+        size: [u32; 2],
+        format: PixelFormat,
+    },
+    // Never coalesced: each update is a change to the image, applied in order.
+    UpdateDynamicImage {
+        source: String,
+        rect: [u32; 4],
+        pixels: Vec<u8>,
+    },
     Font(Vec<u8>),
     DefaultFamily(String),
     ReducedMotion(bool),
@@ -759,6 +784,27 @@ impl Pusher {
     }
     pub fn remove_image(&self, source: String) -> bool {
         self.send(Message::RemoveImage(source))
+    }
+    /// Creates or replaces the dynamic image `source` (`Host::create_dynamic_image`).
+    pub fn create_dynamic_image(
+        &self,
+        source: String,
+        size: [u32; 2],
+        format: PixelFormat,
+    ) -> bool {
+        self.send(Message::CreateDynamicImage {
+            source,
+            size,
+            format,
+        })
+    }
+    /// Updates a rectangle of the dynamic image `source` (`Host::update_dynamic_image`). Updates keep their order.
+    pub fn update_dynamic_image(&self, source: String, rect: [u32; 4], pixels: Vec<u8>) -> bool {
+        self.send(Message::UpdateDynamicImage {
+            source,
+            rect,
+            pixels,
+        })
     }
     /// Loads a TTF or OTF font file for `Font.family` (`Host::add_font`).
     pub fn font(&self, bytes: Vec<u8>) -> bool {

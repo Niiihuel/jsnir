@@ -77,6 +77,7 @@ pub mod apps {
 
 #[cfg(feature = "engine-quickjs")]
 pub use engine::quickjs::compile_bytecode;
+pub use host::PixelFormat;
 #[cfg(feature = "engine-quickjs")]
 use engine::quickjs::QuickJsEngine as Vm;
 use std::{

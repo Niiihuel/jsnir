@@ -2,7 +2,10 @@
 //! opacity layers and backdrop blur. It renders in the target's encoded color space, as browsers
 //! blend, so semi-transparent colors look the same as in CSS.
 use bytemuck::{Pod, Zeroable};
-use jsnir::{host::Corners, text::TextBitmap};
+use jsnir::{
+    host::{Corners, PixelFormat},
+    text::TextBitmap,
+};
 use std::{
     collections::HashMap,
     io::Write,
@@ -871,6 +874,57 @@ impl Renderer {
             size,
             rgba: premultiplied,
         })
+    }
+
+    /// An empty texture of `size` for a dynamic image, with the image that draws it. Its pixels are written with
+    /// `write_dynamic`. `Bgra8` is sampled in its own order, so no shader change or CPU conversion is needed.
+    pub fn dynamic_image(&self, size: [u32; 2], format: PixelFormat) -> (wgpu::Texture, Image) {
+        let format = match format {
+            PixelFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
+            PixelFormat::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
+        };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("JSNIR dynamic image"),
+            size: extent(size),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let bindings = Self::bind(
+            &self.device,
+            &self.layout,
+            &self.sampler,
+            &texture.create_view(&Default::default()),
+        );
+        let image = Image {
+            size: size.map(|side| side as usize),
+            uv: [0., 0., 1., 1.],
+            texture_id: self.next_texture_id.fetch_add(1, Ordering::Relaxed),
+            bindings,
+        };
+        (texture, image)
+    }
+
+    /// Writes `pixels` (tightly packed, 4 bytes a pixel) into `rect` = `[x, y, w, h]` of a dynamic image's texture.
+    /// The copy is queued, so the frame that calls this does not wait for the GPU.
+    pub fn write_dynamic(&self, texture: &wgpu::Texture, rect: [u32; 4], pixels: &[u8]) {
+        let [x, y, w, h] = rect;
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..texture.as_image_copy()
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: None,
+            },
+            extent([w, h]),
+        );
     }
 
     fn bind(
@@ -1853,7 +1907,7 @@ impl Renderer {
     }
 
     /// Draws offscreen and returns the pixels row by row, `stride` bytes apart, in the renderer's format.
-    fn read(&mut self, size: [u32; 2], scale: f32, draws: &[Draw]) -> Result<(usize, Vec<u8>)> {
+    pub(crate) fn read(&mut self, size: [u32; 2], scale: f32, draws: &[Draw]) -> Result<(usize, Vec<u8>)> {
         let extent = extent(size);
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("JSNIR capture"),
@@ -2004,6 +2058,38 @@ mod tests {
         let frame = renderer.read([40, 40], 1., &draws).unwrap();
         assert_close(pixel(&frame, 30, 30), BLACK);
         assert_close(pixel(&frame, 20, 20), RED);
+    }
+
+    #[test]
+    fn a_region_write_changes_only_its_pixels_and_keeps_the_texture() {
+        const BLUE: Color = [0, 0, 255, 255];
+        let mut renderer = renderer();
+        let (texture, image) = renderer.dynamic_image([8, 8], PixelFormat::Rgba8);
+        renderer.write_dynamic(&texture, [0, 0, 8, 8], &BLUE.repeat(8 * 8));
+        // Writing allocates no texture or bind group: the renderer hands out no new ids.
+        let ids = renderer.next_texture_id.load(Ordering::Relaxed);
+        renderer.write_dynamic(&texture, [3, 3, 2, 2], &RED.repeat(4));
+        assert_eq!(renderer.next_texture_id.load(Ordering::Relaxed), ids);
+        let rect = [0., 0., 8., 8.];
+        let draws = [Draw::image_in(&image, rect, [0.; 4], rect, WHITE)];
+        let frame = renderer.read([8, 8], 1., &draws).unwrap();
+        assert_close(pixel(&frame, 3, 3), RED);
+        assert_close(pixel(&frame, 4, 4), RED);
+        assert_close(pixel(&frame, 2, 3), BLUE);
+        assert_close(pixel(&frame, 5, 4), BLUE);
+        assert_close(pixel(&frame, 4, 5), BLUE);
+    }
+
+    #[test]
+    fn a_bgra_dynamic_image_is_sampled_in_its_own_byte_order() {
+        let mut renderer = renderer();
+        let (texture, image) = renderer.dynamic_image([1, 1], PixelFormat::Bgra8);
+        // B=0, G=0, R=255, A=255 in memory order: red.
+        renderer.write_dynamic(&texture, [0, 0, 1, 1], &[0, 0, 255, 255]);
+        let rect = [0., 0., 1., 1.];
+        let draws = [Draw::image_in(&image, rect, [0.; 4], rect, WHITE)];
+        let frame = renderer.read([1, 1], 1., &draws).unwrap();
+        assert_close(pixel(&frame, 0, 0), RED);
     }
 
     // Radii are top-left, top-right, bottom-right, bottom-left: the top-right and bottom-left corners are round.
