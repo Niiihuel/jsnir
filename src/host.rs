@@ -739,6 +739,15 @@ impl LeavingChannel {
         if elapsed <= 0. {
             return self.from;
         }
+        if let Some(spring) = &self.transition.spring {
+            return crate::motion::spring_rest_value(
+                spring,
+                self.from,
+                self.to,
+                f64::from(elapsed),
+            )
+            .unwrap_or(self.to);
+        }
         if self.transition.duration <= 0. || elapsed >= self.transition.duration {
             return self.to;
         }
@@ -747,7 +756,11 @@ impl LeavingChannel {
     }
 
     fn end_offset_ms(&self) -> f64 {
-        f64::from(self.transition.delay.max(0.) + self.transition.duration.max(0.))
+        let delay = f64::from(self.transition.delay.max(0.));
+        match &self.transition.spring {
+            Some(spring) => delay + crate::motion::spring_settle_ms(spring, self.from, self.to),
+            None => delay + f64::from(self.transition.duration.max(0.)),
+        }
     }
 }
 
@@ -781,6 +794,10 @@ fn plan_leaving(id: u16, paint: &Paint, reduced_motion: bool) -> Option<LeavingP
     let pick = |prop: Property, target: Option<f32>| -> Option<(f32, Transition)> {
         let to = target?;
         let tr = transition(paint, prop)?.clone();
+        // A spring has no duration: it leaves until it settles, and under reduced motion it snaps.
+        if tr.spring.is_some() {
+            return (!reduced_motion).then_some((to, tr));
+        }
         if tr.delay.max(0.) + tr.duration.max(0.) <= 0. {
             return None;
         }
@@ -5449,6 +5466,11 @@ fn transition(paint: &Paint, property: Property) -> Option<&Transition> {
     paint.transitions.iter().find(|t| t.property == property)
 }
 
+/// The transition of `property`, except that under reduced motion a spring is not run: it snaps to its target.
+fn transition_for(paint: &Paint, property: Property, reduced: bool) -> Option<&Transition> {
+    transition(paint, property).filter(|t| !(reduced && t.spring.is_some()))
+}
+
 // The wheel's glide and the scrollbar's fade: 150 ms, ease-out.
 fn ease_out(property: Property) -> Transition {
     Transition {
@@ -5947,7 +5969,7 @@ impl<'a> Walker<'a> {
                 if reduced && property == Property::BackdropBlur {
                     continue;
                 }
-                if let (Some(start), Some(t)) = (start, transition(paint, property)) {
+                if let (Some(start), Some(t)) = (start, transition_for(paint, property, reduced)) {
                     motion.start(
                         id,
                         property,
@@ -5979,7 +6001,9 @@ impl<'a> Walker<'a> {
                 .map(|(_, v)| *v)
         };
         let mut number = |property, value: f32, snap: bool| {
-            let tr = (!snap).then(|| transition(paint, property)).flatten();
+            let tr = (!snap)
+                .then(|| transition_for(paint, property, reduced))
+                .flatten();
             let shown = if tr.is_some()
                 || snap
                 || has_active
@@ -6015,7 +6039,7 @@ impl<'a> Walker<'a> {
         };
         let radius_base = paint.radius.corners();
         let radius = {
-            let tr = transition(paint, Property::Radius);
+            let tr = transition_for(paint, Property::Radius, reduced);
             let shown = if tr.is_some() || has_active {
                 motion
                     .show(id, Property::Radius, Value::Quad(radius_base), tr, now)
@@ -6029,7 +6053,7 @@ impl<'a> Walker<'a> {
         };
         // A color animates from transparent when it appears.
         let mut color = |property, value: Option<u32>| {
-            let tr = transition(paint, property);
+            let tr = transition_for(paint, property, reduced);
             if tr.is_none() && !has_active {
                 return match overridden(property) {
                     Some(v) => Some(v.rgba()),
@@ -6318,8 +6342,9 @@ impl<'a> Walker<'a> {
         // `prev` when `width`/`height` transitions start (or restart mid-flight), render the live
         // final layout into `next`, and blend `mix(prev, next, p)` into the animated `screen` rect.
         let has_size_transition = transition(paint, Property::Width)
-            .is_some_and(|t| t.duration > 0.)
-            || transition(paint, Property::Height).is_some_and(|t| t.duration > 0.);
+            .is_some_and(|t| t.duration > 0. || t.spring.is_some())
+            || transition(paint, Property::Height)
+                .is_some_and(|t| t.duration > 0. || t.spring.is_some());
         let wants_crossfade = paint.resize == Resize::Crossfade
             && !self.reduced_motion
             && !ctx.in_crossfade

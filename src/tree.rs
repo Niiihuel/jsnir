@@ -206,6 +206,37 @@ contract_struct! {
         bezier: Option<[f32; 4]>,
         /// Fraction of the eased progress during which the value holds its start (a keyframe at that offset).
         hold: f32,
+        /// A physical spring instead of `duration`, `easing` and `bezier`, which it replaces.
+        spring: Option<Spring>,
+    }
+}
+contract_struct! {
+    /// A damped spring `mass·x'' + damping·x' + stiffness·x = 0`, in SI units: time in seconds, so `stiffness` is per
+    /// second squared and `damping` in kg/s for a unit mass. `velocity` (property units per second) is the start speed
+    /// when the spring starts from rest. The value rests once its displacement and its speed are both below `restDelta`.
+    pub struct Spring as "Spring" {
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+        velocity: f32,
+        rest_delta: f32,
+    }
+}
+impl Spring {
+    fn valid(&self) -> bool {
+        [
+            self.stiffness,
+            self.damping,
+            self.mass,
+            self.velocity,
+            self.rest_delta,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            && self.stiffness > 0.
+            && self.mass > 0.
+            && self.damping >= 0.
+            && self.rest_delta >= 0.
     }
 }
 contract_struct! {
@@ -631,10 +662,9 @@ impl Paint {
                 .flat_map(|v| [v.height, v.width])
                 .flatten()
                 .all(|v| v >= 0.)
-            && self
-                .transitions
-                .iter()
-                .all(|t| t.duration >= 0. && t.delay >= 0.)
+            && self.transitions.iter().all(|t| {
+                t.duration >= 0. && t.delay >= 0. && t.spring.as_ref().is_none_or(Spring::valid)
+            })
             && self.animations.iter().flatten().all(Animation::valid)
     }
 }
@@ -841,6 +871,7 @@ pub(crate) fn ts_decls() -> String {
         Style::ts_decl(),
         Property::ts_decl(),
         Easing::ts_decl(),
+        Spring::ts_decl(),
         Transition::ts_decl(),
         Keyframe::ts_decl(),
         Animation::ts_decl(),

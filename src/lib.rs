@@ -1445,7 +1445,9 @@ mod tests {
                             { property: "radius", duration: 240, easing: "spring" },
                             { property: "scaleX", duration: 150, easing: "easeOut" },
                             { property: "scaleY", duration: 160, easing: "linear" },
-                            { property: "backdropBlur", duration: 200, easing: "easeOut" }
+                            { property: "backdropBlur", duration: 200, easing: "easeOut" },
+                            { property: "x", delay: 5, spring: { stiffness: 800, damping: 56, velocity: -2 } },
+                            { property: "background", spring: { stiffness: 300, damping: 30 } }
                         ],
                         animations: [
                             {
@@ -1597,7 +1599,7 @@ mod tests {
                 assert_eq!(paint.shadows.len(), 2);
                 assert_eq!(paint.shadows[0].blur, 12.);
                 assert_eq!(paint.shadows[0].spread, -1.);
-                assert_eq!(paint.transitions.len(), 5);
+                assert_eq!(paint.transitions.len(), 7);
                 assert_eq!(paint.transitions[0].property, tree::Property::Opacity);
                 assert_eq!(paint.transitions[0].easing, tree::Easing::Bezier);
                 assert_eq!(paint.transitions[0].bezier, Some([0.2, 0.8, 0.2, 1.0]));
@@ -1609,6 +1611,25 @@ mod tests {
                 assert_eq!(paint.transitions[2].property, tree::Property::ScaleX);
                 assert_eq!(paint.transitions[3].property, tree::Property::ScaleY);
                 assert_eq!(paint.transitions[4].property, tree::Property::BackdropBlur);
+                assert_eq!(paint.transitions[5].property, tree::Property::X);
+                assert_eq!(paint.transitions[5].delay, 5.);
+                assert_eq!(
+                    paint.transitions[5].spring,
+                    Some(tree::Spring {
+                        stiffness: 800.,
+                        damping: 56.,
+                        mass: 1.,
+                        velocity: -2.,
+                        rest_delta: 0.01,
+                    })
+                );
+                // Color channels rest at 0.5 (0–255 units) unless `restDelta` says otherwise.
+                assert_eq!(paint.transitions[6].property, tree::Property::Background);
+                assert_eq!(
+                    paint.transitions[6].spring.as_ref().map(|s| s.rest_delta),
+                    Some(0.5)
+                );
+                assert_eq!(paint.transitions[0].spring, None);
                 let anims = paint.animations.as_ref().expect("animations");
                 assert_eq!(anims.len(), 1);
                 assert_eq!(anims[0].property, tree::Property::Scale);

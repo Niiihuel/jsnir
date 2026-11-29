@@ -958,7 +958,8 @@ function tryWritePaint(start: number, paint: Paint): number {
     v = paint.transitions;
     if (v !== undefined && v.length > 0) {
         var trs = v as Transition[];
-        if (p + 1 + trs.length * 8 > cmdCap) return -2;
+        // Worst case per transition: header, 3 timings, 4 bezier points and 5 spring values.
+        if (p + 1 + trs.length * 13 > cmdCap) return -2;
         mask |= 1 << 20;
         u[p++] = trs.length;
         for (var i = 0; i < trs.length; i++) {
@@ -968,11 +969,25 @@ function tryWritePaint(start: number, paint: Paint): number {
             if (prop === undefined || ease === undefined) return -1;
             var hasBez = t.bezier !== undefined;
             if (hasBez && (!Array.isArray(t.bezier) || t.bezier.length !== 4)) return -1;
-            u[p++] = prop | (ease << 4) | (hasBez ? (1 << 7) : 0);
+            var sp = t.spring;
+            var spring: [number, number, number, number, number] | undefined;
+            if (sp !== undefined) {
+                // Color channels rest at 0.5 (0–255 units), everything else at 0.01.
+                var isColor = t.property === "background" || t.property === "edge" || t.property === "color";
+                var k = sp.stiffness ?? NaN, c = sp.damping ?? NaN, m = sp.mass ?? 1;
+                var v0 = sp.velocity ?? 0, rest = sp.restDelta ?? (isColor ? 0.5 : 0.01);
+                if (!(k > 0 && isFinite(k) && c >= 0 && isFinite(c) && m > 0 && isFinite(m)
+                    && isFinite(v0) && rest >= 0 && isFinite(rest))) return -1;
+                spring = [k, c, m, v0, rest];
+            }
+            u[p++] = prop | (ease << 4) | (hasBez ? (1 << 7) : 0) | (spring ? (1 << 8) : 0);
             f[p++] = t.duration ?? 0; f[p++] = t.delay ?? 0; f[p++] = t.hold ?? 0;
             if (hasBez) {
                 var b = t.bezier as [number, number, number, number];
                 f[p++] = b[0]; f[p++] = b[1]; f[p++] = b[2]; f[p++] = b[3];
+            }
+            if (spring) {
+                f[p++] = spring[0]; f[p++] = spring[1]; f[p++] = spring[2]; f[p++] = spring[3]; f[p++] = spring[4];
             }
         }
     }

@@ -8,7 +8,7 @@ use crate::tree::{
     A11y, A11yLive, A11yRole, Align, Anchor, AnchorAlign, Animation, Axis, Cursor, Easing, Edges,
     Exiting, Font, Icon, InlineImage, InputPurpose, Justify, Keyframe, Node, Op, Paint,
     PlacementSubscription, Position, Property, Radius, Resize, ScrollAnchor, ScrollEdge, Scrollbar,
-    Shadow, Side, Span, Starting, Style, TextAlign, Transition, Tree, Variant,
+    Shadow, Side, Span, Spring, Starting, Style, TextAlign, Transition, Tree, Variant,
 };
 
 /// TypeScript type of a value that crosses the boundary.
@@ -444,11 +444,23 @@ fn decode_transitions(words: &[u32], i: &mut usize) -> Result<Vec<Transition>, S
         let property = decode_property(hdr & 0xf)?;
         let easing = decode_easing((hdr >> 4) & 0x7)?;
         let has_bezier = hdr & (1 << 7) != 0;
+        let has_spring = hdr & (1 << 8) != 0;
         let duration = next_f32(words, i)?;
         let delay = next_f32(words, i)?;
         let hold = next_f32(words, i)?;
         let bezier = if has_bezier {
             Some(next_f32x4(words, i)?)
+        } else {
+            None
+        };
+        let spring = if has_spring {
+            Some(Spring {
+                stiffness: next_f32(words, i)?,
+                damping: next_f32(words, i)?,
+                mass: next_f32(words, i)?,
+                velocity: next_f32(words, i)?,
+                rest_delta: next_f32(words, i)?,
+            })
         } else {
             None
         };
@@ -459,6 +471,7 @@ fn decode_transitions(words: &[u32], i: &mut usize) -> Result<Vec<Transition>, S
             easing,
             bezier,
             hold,
+            spring,
         });
     }
     Ok(transitions)
