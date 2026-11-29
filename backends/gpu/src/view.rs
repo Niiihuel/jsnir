@@ -1,9 +1,9 @@
 //! Turns the host's drawing items into GPU draws, packing text and icon bitmaps into the
 //! renderer's persistent texture atlas and caching them between frames without O(N²) eviction.
-use crate::renderer::{AtlasAlloc, Draw, Image, Renderer};
+use crate::renderer::{AtlasAlloc, Color, Draw, Image, Renderer};
 use jsnir::{
     editor::EditorBitmapKey,
-    host::{Host, ImageData, Item, Rect},
+    host::{CellFlags, Corners, GridCell, Host, ImageData, Item, Rect},
     icons,
     text::{TextBitmap, TextStyle, node_spans},
     tree::{Icon, Span, TextAlign},
@@ -113,6 +113,69 @@ struct DynamicEntry {
     seq: u64,
 }
 
+// What a `TextGrid` cell's glyphs and rows were lowered with, in exact bits. `pixels` is `scale * zoom`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct GridStyle {
+    cell: [u32; 2],
+    pixels: u32,
+    size: u32,
+    weight: u16,
+    family: Option<String>,
+}
+
+// One glyph bitmap: the cell's text in `style`, bold and italic as flagged, `wide` when it spans two cells.
+#[derive(PartialEq, Eq, Hash)]
+struct GlyphKey {
+    text: String,
+    wide: bool,
+    bold: bool,
+    italic: bool,
+    style: GridStyle,
+}
+
+struct GlyphEntry {
+    entry: CacheEntry,
+    // A color glyph (emoji) keeps its own colors; a mask is white with alpha and takes the cell's color.
+    colored: bool,
+}
+
+// Logical pixels from the top-left corner of a row, which is the grid's origin plus `row * cell height`.
+enum RowPiece {
+    Fill {
+        rect: Rect,
+        color: Color,
+    },
+    Glyph {
+        at: [f32; 2],
+        image: Image,
+        colored: bool,
+        color: Color,
+        dim: bool,
+    },
+}
+
+// A lowered row, kept while its row version, columns, font and atlas epoch stay the same.
+struct RowEntry {
+    cols: u16,
+    epoch: u64,
+    style: GridStyle,
+    pieces: Vec<RowPiece>,
+    last_used: u64,
+}
+
+// Where a `TextGrid` item sits and how it is scaled and clipped this frame.
+struct GridPlace {
+    origin: [f32; 2],
+    zoom: f32,
+    stretch: [f32; 2],
+    stretched: bool,
+    scale: f32,
+    clip: Rect,
+    round_clip: Option<(Rect, Corners)>,
+    opacity: f32,
+    brightness: f32,
+}
+
 #[derive(Default)]
 pub struct View {
     texts: HashMap<TextKey, CacheEntry>,
@@ -123,12 +186,19 @@ pub struct View {
     dynamic: HashMap<u64, DynamicEntry>,
     // The focused field's text bitmap and the key it was made for; no image while the field is empty.
     editor: Option<(EditorBitmapKey, Option<Image>)>,
+    glyphs: HashMap<GlyphKey, GlyphEntry>,
+    // Lowered rows of every `TextGrid`, keyed by their row version (unique within a host).
+    grid_rows: HashMap<u64, RowEntry>,
     // The host's font epoch when the bitmaps were made.
     font_epoch: u64,
     atlas_epoch: u64,
     atlas_needs_clear: bool,
     standalone_count: usize,
     frame_id: u64,
+    #[cfg(test)]
+    glyph_rasters: usize,
+    #[cfg(test)]
+    rows_lowered: usize,
 }
 
 fn style_bits(style: &TextStyle) -> [u32; 4] {
@@ -147,6 +217,8 @@ impl View {
         self.icons.clear();
         self.images.clear();
         self.dynamic.clear();
+        self.glyphs.clear();
+        self.grid_rows.clear();
         self.editor = None;
         self.atlas_epoch = 0;
         self.atlas_needs_clear = false;
@@ -240,6 +312,138 @@ impl View {
         }
     }
 
+    // The glyph bitmap of one grid cell (or two, when wide), rasterized once per key with the text engine.
+    fn glyph(
+        &mut self,
+        host: &mut Host,
+        renderer: &mut Renderer,
+        key: GlyphKey,
+        max_side: usize,
+    ) -> Option<(Image, bool)> {
+        if let Some(glyph) = self.glyphs.get_mut(&key) {
+            glyph.entry.last_used = self.frame_id;
+            return Some((glyph.entry.image.clone(), glyph.colored));
+        }
+        #[cfg(test)]
+        {
+            self.glyph_rasters += 1;
+        }
+        let [cw, ch] = key.style.cell.map(f32::from_bits);
+        let style = TextStyle {
+            size: f32::from_bits(key.style.size),
+            line_height: ch,
+            weight: key.style.weight,
+            letter_spacing: 0.,
+            color: [255; 4],
+            family: key.style.family.clone(),
+            align: TextAlign::Start,
+        };
+        let span = Span {
+            text: key.text.clone(),
+            weight: key.bold.then_some(700),
+            italic: key.italic,
+            ..Span::default()
+        };
+        let width = if key.wide { 2. * cw } else { cw };
+        let bitmap = host.raster_text(
+            &[span],
+            [width, ch],
+            f32::from_bits(key.style.pixels),
+            false,
+            max_side,
+            style,
+        )?;
+        // A white mask has red, green and blue equal to its alpha, premultiplied; anything else is a color glyph.
+        let colored = bitmap
+            .rgba
+            .chunks_exact(4)
+            .any(|px| px[0] != px[3] || px[1] != px[3] || px[2] != px[3]);
+        let entry = self.upload_tile(renderer, bitmap);
+        let image = entry.image.clone();
+        self.glyphs.insert(key, GlyphEntry { entry, colored });
+        Some((image, colored))
+    }
+
+    // Lowers one row of cells into pieces relative to the row's top-left corner. Cells past `cols` are not drawn.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_row(
+        &mut self,
+        host: &mut Host,
+        renderer: &mut Renderer,
+        cells: &[GridCell],
+        cols: u16,
+        cell: [f32; 2],
+        style: &GridStyle,
+        max_side: usize,
+    ) -> Vec<RowPiece> {
+        let [cw, ch] = cell;
+        let cells = &cells[..cells.len().min(cols as usize)];
+        let mut pieces = Vec::new();
+        // The background of a wide cell's spacer is the wide cell's own: the spacer draws nothing.
+        let background = |i: usize| {
+            let cell = &cells[i];
+            if cell.flags.contains(CellFlags::WIDE_SPACER) && i > 0 {
+                cells[i - 1].bg
+            } else {
+                cell.bg
+            }
+        };
+        let mut i = 0;
+        while i < cells.len() {
+            let Some(bg) = background(i) else {
+                i += 1;
+                continue;
+            };
+            let start = i;
+            while i < cells.len() && background(i) == Some(bg) {
+                i += 1;
+            }
+            pieces.push(RowPiece::Fill {
+                rect: [start as f32 * cw, 0., (i - start) as f32 * cw, ch],
+                color: bg,
+            });
+        }
+        for (index, data) in cells.iter().enumerate() {
+            if data.flags.contains(CellFlags::WIDE_SPACER) {
+                continue;
+            }
+            let wide = data.flags.contains(CellFlags::WIDE);
+            let span = if wide { 2. } else { 1. };
+            let x = index as f32 * cw;
+            if data.text.chars().any(|c| !c.is_whitespace()) {
+                let key = GlyphKey {
+                    text: data.text.clone(),
+                    wide,
+                    bold: data.flags.contains(CellFlags::BOLD),
+                    italic: data.flags.contains(CellFlags::ITALIC),
+                    style: style.clone(),
+                };
+                if let Some((image, colored)) = self.glyph(host, renderer, key, max_side) {
+                    pieces.push(RowPiece::Glyph {
+                        at: [x, 0.],
+                        image,
+                        colored,
+                        color: data.fg,
+                        dim: data.flags.contains(CellFlags::DIM),
+                    });
+                }
+            }
+            if data.flags.contains(CellFlags::UNDERLINE) {
+                pieces.push(RowPiece::Fill {
+                    rect: [x, ch - 1., span * cw, 1.],
+                    color: data.underline.unwrap_or(data.fg),
+                });
+            }
+            if data.flags.contains(CellFlags::STRIKE) {
+                pieces.push(RowPiece::Fill {
+                    rect: [x, (ch * 0.5).floor(), span * cw, 1.],
+                    color: data.fg,
+                });
+            }
+        }
+        pieces
+    }
+
     pub fn draws(
         &mut self,
         host: &mut Host,
@@ -255,6 +459,8 @@ impl View {
             // The fonts changed: every bitmap of text, and the focused field's, was made with the old ones.
             self.texts.clear();
             self.icons.clear();
+            self.glyphs.clear();
+            self.grid_rows.clear();
             self.editor = None;
             renderer.clear_atlas();
             self.atlas_epoch = renderer.atlas_epoch();
@@ -265,6 +471,7 @@ impl View {
             renderer.clear_atlas();
             self.texts.retain(|_, e| e.atlas_epoch.is_none());
             self.icons.retain(|_, e| e.atlas_epoch.is_none());
+            self.glyphs.retain(|_, e| e.entry.atlas_epoch.is_none());
             self.atlas_epoch = renderer.atlas_epoch();
             self.atlas_needs_clear = false;
         } else if self.atlas_epoch != renderer.atlas_epoch() {
@@ -273,6 +480,8 @@ impl View {
                 .retain(|_, e| e.atlas_epoch.is_none_or(|ep| ep == epoch));
             self.icons
                 .retain(|_, e| e.atlas_epoch.is_none_or(|ep| ep == epoch));
+            self.glyphs
+                .retain(|_, e| e.entry.atlas_epoch.is_none_or(|ep| ep == epoch));
             self.atlas_epoch = epoch;
         }
 
@@ -545,8 +754,65 @@ impl View {
                             .masked(mask),
                     );
                 }
-                // Phase 2: lower `TextGrid` cells into the glyph atlas and fills. Nothing is drawn yet.
-                Item::Grid { .. } => {}
+                Item::Grid {
+                    rect,
+                    cell,
+                    font,
+                    zoom,
+                    stretch,
+                    opacity,
+                    brightness,
+                    clip,
+                    round_clip,
+                    grid,
+                } => {
+                    let style = GridStyle {
+                        cell: cell.map(f32::to_bits),
+                        pixels: (scale * zoom).to_bits(),
+                        size: font.size.to_bits(),
+                        weight: font.weight,
+                        family: font.family.clone(),
+                    };
+                    let place = GridPlace {
+                        origin: [rect[0], rect[1]],
+                        zoom,
+                        stretch,
+                        stretched: (stretch[0] - 1.).abs() > 1e-4 || (stretch[1] - 1.).abs() > 1e-4,
+                        scale,
+                        clip,
+                        round_clip,
+                        opacity,
+                        brightness,
+                    };
+                    let epoch = renderer.atlas_epoch();
+                    for (index, row) in grid.rows_data.iter().enumerate() {
+                        let cached = self.grid_rows.get(&row.version).is_some_and(|e| {
+                            e.cols == grid.cols && e.epoch == epoch && e.style == style
+                        });
+                        if !cached {
+                            let pieces = self.lower_row(
+                                host, renderer, &row.cells, grid.cols, cell, &style, max_side,
+                            );
+                            self.grid_rows.insert(
+                                row.version,
+                                RowEntry {
+                                    cols: grid.cols,
+                                    epoch,
+                                    style: style.clone(),
+                                    pieces,
+                                    last_used: frame_id,
+                                },
+                            );
+                            #[cfg(test)]
+                            {
+                                self.rows_lowered += 1;
+                            }
+                        }
+                        let entry = self.grid_rows.get_mut(&row.version).expect("lowered above");
+                        entry.last_used = frame_id;
+                        place.push(&mut draws, &entry.pieces, index as f32 * cell[1]);
+                    }
+                }
                 Item::Editor {
                     rect,
                     frame,
@@ -630,6 +896,8 @@ impl View {
         }
         // A dynamic image not drawn this frame loses its texture; the host then sends it whole when it returns.
         self.dynamic.retain(|_, entry| entry.last_used == frame_id);
+        self.grid_rows
+            .retain(|_, entry| entry.last_used == frame_id);
         if self.standalone_count > 0 {
             let mut standalone = 0usize;
             self.texts.retain(|_, e| {
@@ -646,9 +914,76 @@ impl View {
                 }
                 keep
             });
+            self.glyphs.retain(|_, e| {
+                let entry = &e.entry;
+                let keep = entry.atlas_epoch.is_some() || entry.last_used == frame_id;
+                if keep && entry.atlas_epoch.is_none() {
+                    standalone += 1;
+                }
+                keep
+            });
             self.standalone_count = standalone;
         }
         draws
+    }
+}
+
+impl GridPlace {
+    // `color` with its channels scaled by brightness and its alpha by opacity and `alpha`, straight as the renderer takes it.
+    fn color(&self, color: Color, alpha: f32) -> Color {
+        let lit = |c: u8| (f32::from(c) * self.brightness).round().clamp(0., 255.) as u8;
+        let a = (f32::from(color[3]) * self.opacity * alpha)
+            .round()
+            .clamp(0., 255.) as u8;
+        [lit(color[0]), lit(color[1]), lit(color[2]), a]
+    }
+
+    // Emits the pieces of one row, which starts `row_y` logical pixels below the grid's origin.
+    fn push(&self, draws: &mut Vec<Draw>, pieces: &[RowPiece], row_y: f32) {
+        let [zx, zy] = [self.zoom * self.stretch[0], self.zoom * self.stretch[1]];
+        for piece in pieces {
+            match piece {
+                RowPiece::Fill {
+                    rect: [x, y, w, h],
+                    color,
+                } => {
+                    let rect = [
+                        self.origin[0] + x * zx,
+                        self.origin[1] + (y + row_y) * zy,
+                        w * zx,
+                        h * zy,
+                    ];
+                    draws.push(
+                        Draw::fill(rect, self.clip, self.color(*color, 1.))
+                            .rounded_clip(self.round_clip),
+                    );
+                }
+                RowPiece::Glyph {
+                    at: [x, y],
+                    image,
+                    colored,
+                    color,
+                    dim,
+                } => {
+                    let x = self.origin[0] + x * zx;
+                    let y = self.origin[1] + (y + row_y) * zy;
+                    let alpha = if *dim { 0.5 } else { 1. };
+                    let tint = self.color(if *colored { [255; 4] } else { *color }, alpha);
+                    // The glyph's own size, as `Item::Text` draws its bitmap: snapped unless stretched.
+                    let [w, h] = image.size.map(|side| side as f32 / self.scale);
+                    let rect = if self.stretched {
+                        [x, y, w * self.stretch[0], h * self.stretch[1]]
+                    } else {
+                        let [x, y] = snap([x, y], self.scale);
+                        [x, y, w, h]
+                    };
+                    draws.push(
+                        Draw::image_in(image, rect, [0.; 4], self.clip, tint)
+                            .rounded_clip(self.round_clip),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -817,5 +1152,179 @@ mod tests {
         // `near` shows seq 2 = base: the kept rectangles are enough.
         let image = draw(&mut near, &mut host, &mut renderer);
         assert_eq!(texels(&near, &mut renderer, &image), colors(&image));
+    }
+
+    const INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+    const RED: Color = [255, 0, 0, 255];
+    const BLUE: Color = [0, 0, 255, 255];
+    // The readback target is cleared to opaque black.
+    const CLEAR: [u8; 4] = [0, 0, 0, 255];
+
+    // A 10 x 20 logical cell grid "g" of Inter at 20 px, placed at the top-left of a 200 x 100 target.
+    fn grid_host(cols: u16, rows: u16) -> Host {
+        let app = r#"
+            function App() {
+                return h(TextGrid, { source: "g", cellWidth: 10, cellHeight: 20,
+                    font: { family: "Inter", size: 20 }, style: { width: 100, height: 40 } });
+            }
+            mount(App);
+        "#;
+        let mut host = Host::new(
+            format!("{}\n{app}", jsnir::apps::SDK),
+            "{}".into(),
+            TextEngine::default(),
+        );
+        host.add_font(INTER.to_vec());
+        mounted(&mut host);
+        host.set_grid_size("g", cols, rows);
+        host
+    }
+
+    fn cell(text: &str, fg: Color) -> GridCell {
+        GridCell {
+            text: text.into(),
+            fg,
+            bg: None,
+            flags: CellFlags::default(),
+            underline: None,
+        }
+    }
+
+    // Draws the next frame of `host` with `view` into a 200 x 100 target. Returns the grid's rectangle, the RGBA
+    // pixels of the target (row stride in bytes) and the draws.
+    fn grid_pixels(
+        view: &mut View,
+        host: &mut Host,
+        renderer: &mut Renderer,
+    ) -> (Rect, usize, Vec<u8>) {
+        let frame = host.frame(200., 100., 1., 4096);
+        let rect = frame
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Grid { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("the grid");
+        let draws = view.draws(host, renderer, frame.items, 1.);
+        let (stride, bytes) = renderer.read([200, 100], 1., &draws).unwrap();
+        (rect, stride, bytes)
+    }
+
+    fn pixel(bytes: &[u8], stride: usize, x: usize, y: usize) -> [u8; 4] {
+        bytes[y * stride + x * 4..][..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn a_cell_background_paints_its_rect() {
+        let (mut host, mut renderer, mut view) = (grid_host(3, 1), renderer(), View::default());
+        let blue_cell = |flags| GridCell {
+            bg: Some(BLUE),
+            flags,
+            ..cell(" ", RED)
+        };
+        host.set_grid_rows(
+            "g",
+            [(
+                0,
+                vec![
+                    blue_cell(CellFlags::default()),
+                    blue_cell(CellFlags::default()),
+                    cell(" ", RED),
+                ],
+            )],
+        );
+        let (rect, stride, bytes) = grid_pixels(&mut view, &mut host, &mut renderer);
+        let (x, y) = (rect[0] as usize, rect[1] as usize);
+        assert_eq!(pixel(&bytes, stride, x + 5, y + 10), BLUE);
+        assert_eq!(pixel(&bytes, stride, x + 15, y + 10), BLUE);
+        // The third cell has no background: nothing is painted there.
+        assert_eq!(pixel(&bytes, stride, x + 25, y + 10), CLEAR);
+    }
+
+    #[test]
+    fn the_same_glyph_in_two_cells_is_rasterized_once() {
+        let (mut host, mut renderer, mut view) = (grid_host(2, 1), renderer(), View::default());
+        host.set_grid_rows("g", [(0, vec![cell("M", RED), cell("M", RED)])]);
+        grid_pixels(&mut view, &mut host, &mut renderer);
+        assert_eq!(view.glyph_rasters, 1);
+    }
+
+    #[test]
+    fn an_unchanged_row_is_not_lowered_again() {
+        let (mut host, mut renderer, mut view) = (grid_host(1, 2), renderer(), View::default());
+        host.set_grid_rows("g", [(0, vec![cell("A", RED)]), (1, vec![cell("B", RED)])]);
+        grid_pixels(&mut view, &mut host, &mut renderer);
+        assert_eq!(view.rows_lowered, 2);
+        grid_pixels(&mut view, &mut host, &mut renderer);
+        assert_eq!(view.rows_lowered, 2);
+        host.set_grid_rows("g", [(1, vec![cell("C", RED)])]);
+        grid_pixels(&mut view, &mut host, &mut renderer);
+        assert_eq!(view.rows_lowered, 3);
+    }
+
+    #[test]
+    fn a_glyph_is_tinted_with_its_foreground() {
+        let (mut host, mut renderer, mut view) = (grid_host(1, 1), renderer(), View::default());
+        host.set_grid_rows("g", [(0, vec![cell("M", RED)])]);
+        let (rect, stride, bytes) = grid_pixels(&mut view, &mut host, &mut renderer);
+        let (x0, y0) = (rect[0] as usize, rect[1] as usize);
+        let mut inked = 0;
+        for y in y0..y0 + 100 {
+            for x in x0..x0 + 200 {
+                let [r, g, b, _] = pixel(&bytes, stride, x, y);
+                let inside = x < x0 + 10 && y < y0 + 20;
+                if pixel(&bytes, stride, x, y) == CLEAR {
+                    continue;
+                }
+                assert!(inside, "ink outside the cell at ({x}, {y})");
+                assert!(
+                    r > 0 && g == 0 && b == 0,
+                    "not red at ({x}, {y}): {:?}",
+                    [r, g, b]
+                );
+                inked += 1;
+            }
+        }
+        assert!(inked > 0, "the glyph drew nothing");
+    }
+
+    #[test]
+    fn a_wide_cell_spans_two_cells_and_its_spacer_draws_nothing() {
+        let (mut host, mut renderer, mut view) = (grid_host(3, 1), renderer(), View::default());
+        // The glyph of a 20 px "M" is wider than one 10 px cell: a wide one shows ink past the first cell.
+        let wide = GridCell {
+            flags: CellFlags::WIDE,
+            ..cell("M", RED)
+        };
+        let spacer = GridCell {
+            flags: CellFlags::WIDE_SPACER,
+            ..cell("M", RED)
+        };
+        let ink_past_first_cell = |bytes: &[u8], stride: usize, rect: Rect| {
+            let (x0, y0) = (rect[0] as usize, rect[1] as usize);
+            (x0 + 10..x0 + 30).any(|x| (y0..y0 + 20).any(|y| pixel(bytes, stride, x, y) != CLEAR))
+        };
+        host.set_grid_rows("g", [(0, vec![wide, cell(" ", RED), cell(" ", RED)])]);
+        let (rect, stride, bytes) = grid_pixels(&mut view, &mut host, &mut renderer);
+        assert!(ink_past_first_cell(&bytes, stride, rect));
+
+        host.set_grid_rows(
+            "g",
+            [(0, vec![cell("M", RED), cell(" ", RED), cell(" ", RED)])],
+        );
+        let (rect, stride, bytes) = grid_pixels(&mut view, &mut host, &mut renderer);
+        assert!(!ink_past_first_cell(&bytes, stride, rect));
+
+        // A spacer with a glyph of its own draws nothing.
+        host.set_grid_rows("g", [(0, vec![cell(" ", RED), spacer, cell(" ", RED)])]);
+        let (rect, stride, bytes) = grid_pixels(&mut view, &mut host, &mut renderer);
+        assert!(!ink_past_first_cell(&bytes, stride, rect));
+        assert!((rect[0] as usize..rect[0] as usize + 30).all(|x| pixel(
+            &bytes,
+            stride,
+            x,
+            rect[1] as usize + 10
+        ) == CLEAR));
     }
 }

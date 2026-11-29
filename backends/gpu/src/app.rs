@@ -9,7 +9,7 @@ use crate::{
 };
 use jsnir::{
     editor::EditorEvent,
-    host::{Cursor, DevError, Host, PixelFormat},
+    host::{Cursor, DevError, GridCell, Host, PixelFormat},
 };
 use std::{
     path::{Path, PathBuf},
@@ -522,6 +522,11 @@ impl ApplicationHandler<AppEvent> for AppWindow {
                     size,
                     format,
                 } => self.host.create_dynamic_image(source, size, format),
+                Message::GridSize { source, cols, rows } => {
+                    self.host.set_grid_size(&source, cols, rows)
+                }
+                Message::GridRows { source, rows } => self.host.set_grid_rows(&source, rows),
+                Message::RemoveGrid(source) => self.host.remove_grid(&source),
                 Message::UpdateDynamicImage {
                     source,
                     rect,
@@ -688,6 +693,17 @@ enum Message {
         size: [u32; 2],
         format: PixelFormat,
     },
+    GridSize {
+        source: String,
+        cols: u16,
+        rows: u16,
+    },
+    // Coalesced per (source, row) by `coalesce_grid_rows`: only the newest update of a row survives a burst.
+    GridRows {
+        source: String,
+        rows: Vec<(u16, Vec<GridCell>)>,
+    },
+    RemoveGrid(String),
     // Never coalesced: each update is a change to the image, applied in order.
     UpdateDynamicImage {
         source: String,
@@ -798,6 +814,26 @@ impl Pusher {
             format,
         })
     }
+    /// Sets the size of the `TextGrid` `source` in cells (`Host::set_grid_size`).
+    pub fn grid_size(&self, source: impl Into<String>, cols: u16, rows: u16) -> bool {
+        self.send(Message::GridSize {
+            source: source.into(),
+            cols,
+            rows,
+        })
+    }
+    /// Replaces whole rows of the `TextGrid` `source` (`Host::set_grid_rows`). Within a burst, only the newest update of
+    /// each row is applied.
+    pub fn grid_rows(&self, source: impl Into<String>, rows: Vec<(u16, Vec<GridCell>)>) -> bool {
+        self.send(Message::GridRows {
+            source: source.into(),
+            rows,
+        })
+    }
+    /// Stops drawing the `TextGrid` `source` (`Host::remove_grid`).
+    pub fn remove_grid(&self, source: impl Into<String>) -> bool {
+        self.send(Message::RemoveGrid(source.into()))
+    }
     /// Updates a rectangle of the dynamic image `source` (`Host::update_dynamic_image`). Updates keep their order.
     pub fn update_dynamic_image(&self, source: String, rect: [u32; 4], pixels: Vec<u8>) -> bool {
         self.send(Message::UpdateDynamicImage {
@@ -856,9 +892,34 @@ impl Pusher {
     }
 }
 
+/// Drops grid rows that a later update of the same `(source, row)` in the burst replaces. Other messages keep their order.
+fn coalesce_grid_rows(messages: Vec<Message>) -> Vec<Message> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(messages.len());
+    for message in messages.into_iter().rev() {
+        match message {
+            Message::GridRows { source, rows } => {
+                let mut rows: Vec<_> = rows
+                    .into_iter()
+                    .rev()
+                    .filter(|(row, _)| seen.insert((source.clone(), *row)))
+                    .collect();
+                if !rows.is_empty() {
+                    rows.reverse();
+                    kept.push(Message::GridRows { source, rows });
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 /// Drops superseded `Message::PushKeyed` entries in a drained burst while preserving
 /// chronological order relative to all other messages (`Push`, `Image`, `Reload`, etc.).
 fn coalesce_messages(messages: Vec<Message>) -> Vec<Message> {
+    let messages = coalesce_grid_rows(messages);
     let keyed_count = messages
         .iter()
         .filter(|m| matches!(m, Message::PushKeyed { .. }))
@@ -952,6 +1013,43 @@ mod tests {
         shared.set_scale(1.5);
         assert_eq!(shared.scale(), 1.5);
         assert_eq!(*seen.lock().unwrap(), [1.5]);
+    }
+
+    #[test]
+    fn coalesce_grid_rows_keeps_only_the_newest_update_of_each_row() {
+        let cell = |text: &str| GridCell {
+            text: text.into(),
+            fg: [255; 4],
+            bg: None,
+            flags: Default::default(),
+            underline: None,
+        };
+        let messages = vec![
+            Message::GridRows {
+                source: "g".into(),
+                rows: vec![(0, vec![cell("a")]), (1, vec![cell("b")])],
+            },
+            Message::GridRows {
+                source: "other".into(),
+                rows: vec![(0, vec![cell("x")])],
+            },
+            Message::GridRows {
+                source: "g".into(),
+                rows: vec![(1, vec![cell("c")]), (1, vec![cell("d")])],
+            },
+        ];
+        let summary: Vec<String> = coalesce_messages(messages)
+            .into_iter()
+            .map(|m| match m {
+                Message::GridRows { source, rows } => rows
+                    .into_iter()
+                    .map(|(row, cells)| format!("{source}:{row}={}", cells[0].text))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(summary, ["g:0=a", "other:0=x", "g:1=d"]);
     }
 
     #[test]
