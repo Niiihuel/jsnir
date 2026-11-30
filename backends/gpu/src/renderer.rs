@@ -144,6 +144,13 @@ pub fn kawase(radius: f32) -> (u32, f32) {
 // Measured standard deviation of the blur per pixel of `offset * 2^passes`.
 const KAWASE_SIGMA: f32 = 1.5;
 
+#[cfg(test)]
+impl Shape {
+    pub(crate) fn rect(&self) -> Rect {
+        self.rect
+    }
+}
+
 impl Draw {
     pub fn fill(rect: Rect, clip: Rect, color: Color) -> Self {
         Self::gradient(rect, clip, [0.; 4], color, color)

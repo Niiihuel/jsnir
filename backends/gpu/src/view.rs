@@ -167,6 +167,8 @@ struct RowEntry {
 struct GridPlace {
     origin: [f32; 2],
     zoom: f32,
+    // `zoom` over the quantized zoom the glyphs were rasterized at.
+    resample: f32,
     stretch: [f32; 2],
     stretched: bool,
     scale: f32,
@@ -199,6 +201,8 @@ pub struct View {
     glyph_rasters: usize,
     #[cfg(test)]
     rows_lowered: usize,
+    #[cfg(test)]
+    text_rasters: usize,
 }
 
 fn style_bits(style: &TextStyle) -> [u32; 4] {
@@ -617,14 +621,19 @@ impl View {
                     clip,
                     round_clip,
                 } => {
-                    // Rasterized at its logical size and `zoom = min(kx, ky)`; stretched on GPU when `kx != ky`.
-                    let stretched =
-                        (stretch[0] - 1.).abs() > 1e-4 || (stretch[1] - 1.).abs() > 1e-4;
-                    let size = [
-                        rect[2] / (zoom * stretch[0]),
-                        rect[3] / (zoom * stretch[1]),
-                    ];
-                    let pixels = scale * zoom;
+                    // Rasterized at its logical size and a quantized zoom (`raster_zoom`), then stretched on GPU by
+                    // `zoom / raster` and by `stretch` when `kx != ky`.
+                    let raster = raster_zoom(zoom);
+                    let resample = zoom / raster;
+                    let stretched = raster != zoom
+                        || (stretch[0] - 1.).abs() > 1e-4
+                        || (stretch[1] - 1.).abs() > 1e-4;
+                    let mut size = [rect[2] / (zoom * stretch[0]), rect[3] / (zoom * stretch[1])];
+                    // `rect / zoom` drifts by an ULP per animated frame; a resampled bitmap does not need those bits.
+                    if raster != zoom {
+                        size = size.map(|side| (side * 64.).round() / 64.);
+                    }
+                    let pixels = scale * raster;
                     let key = TextKey {
                         text,
                         spans: spans.map(SpanList),
@@ -641,8 +650,8 @@ impl View {
                             let dst = [
                                 rect[0],
                                 rect[1],
-                                (img.size[0] as f32 / scale) * stretch[0],
-                                (img.size[1] as f32 / scale) * stretch[1],
+                                (img.size[0] as f32 / scale) * resample * stretch[0],
+                                (img.size[1] as f32 / scale) * resample * stretch[1],
                             ];
                             draws.push(
                                 Draw::image_in(img, dst, [0.; 4], clip, [255; 4])
@@ -659,6 +668,10 @@ impl View {
                         entry.last_used = frame_id;
                         push_text(&mut draws, &entry.image);
                     } else {
+                        #[cfg(test)]
+                        {
+                            self.text_rasters += 1;
+                        }
                         style.family = key.family.clone();
                         let runs = node_spans(
                             &key.text,
@@ -766,9 +779,10 @@ impl View {
                     round_clip,
                     grid,
                 } => {
+                    let raster = raster_zoom(zoom);
                     let style = GridStyle {
                         cell: cell.map(f32::to_bits),
-                        pixels: (scale * zoom).to_bits(),
+                        pixels: (scale * raster).to_bits(),
                         size: font.size.to_bits(),
                         weight: font.weight,
                         family: font.family.clone(),
@@ -776,8 +790,11 @@ impl View {
                     let place = GridPlace {
                         origin: [rect[0], rect[1]],
                         zoom,
+                        resample: zoom / raster,
                         stretch,
-                        stretched: (stretch[0] - 1.).abs() > 1e-4 || (stretch[1] - 1.).abs() > 1e-4,
+                        stretched: raster != zoom
+                            || (stretch[0] - 1.).abs() > 1e-4
+                            || (stretch[1] - 1.).abs() > 1e-4,
                         scale,
                         clip,
                         round_clip,
@@ -972,6 +989,7 @@ impl GridPlace {
                     // The glyph's own size, as `Item::Text` draws its bitmap: snapped unless stretched.
                     let [w, h] = image.size.map(|side| side as f32 / self.scale);
                     let rect = if self.stretched {
+                        let [w, h] = [w * self.resample, h * self.resample];
                         [x, y, w * self.stretch[0], h * self.stretch[1]]
                     } else {
                         let [x, y] = snap([x, y], self.scale);
@@ -985,6 +1003,24 @@ impl GridPlace {
             }
         }
     }
+}
+
+// Text is rasterized at zoom steps of 2^(k / STEPS) so an animated scale reuses one bitmap per step; the GPU
+// stretches it to the exact zoom. Steps per octave: 8 gives ~9% steps.
+const ZOOM_STEPS_PER_OCTAVE: f32 = 8.;
+// A zoom this close to a step (or to 1.0) is used exactly, so settled UI renders pixel-exact.
+const ZOOM_EPSILON: f32 = 1e-4;
+
+// The zoom text is rasterized at: the next step above `zoom`, so the GPU only downscales and glyphs stay crisp.
+fn raster_zoom(zoom: f32) -> f32 {
+    if !(zoom > 0. && zoom.is_finite()) {
+        return zoom;
+    }
+    let steps = zoom.log2() * ZOOM_STEPS_PER_OCTAVE;
+    if (zoom - 2f32.powf(steps.round() / ZOOM_STEPS_PER_OCTAVE)).abs() <= ZOOM_EPSILON {
+        return zoom;
+    }
+    2f32.powf(steps.ceil() / ZOOM_STEPS_PER_OCTAVE)
 }
 
 // Bitmaps are drawn 1:1 with device pixels: a fractional origin would blur them through filtering.
@@ -1326,5 +1362,196 @@ mod tests {
             x,
             rect[1] as usize + 10
         ) == CLEAR));
+    }
+
+    // A text of logical layout `[120, 24]`, as the host lays it out, scaled by `zoom` (and `stretch` for kx != ky).
+    fn scaled_text(zoom: f32, stretch: [f32; 2]) -> Item {
+        Item::Text {
+            rect: [10., 10., 120. * zoom * stretch[0], 24. * zoom * stretch[1]],
+            text: "Modal title".into(),
+            spans: None,
+            style: TextStyle {
+                size: 16.,
+                line_height: 24.,
+                ..TextStyle::default()
+            },
+            wrap: false,
+            zoom,
+            stretch,
+            clip: [0., 0., 640., 560.],
+            round_clip: None,
+        }
+    }
+
+    // The size of the one text quad `view` drew, and the size an unquantized draw gets: the bitmap rasterized at the
+    // exact zoom, stretched by `stretch`.
+    fn text_quad(
+        view: &mut View,
+        host: &mut Host,
+        renderer: &mut Renderer,
+        item: Item,
+    ) -> ([f32; 2], [f32; 2]) {
+        let Item::Text { zoom, stretch, .. } = item else {
+            unreachable!()
+        };
+        let exact = host
+            .raster_text(
+                &[jsnir::tree::Span {
+                    text: "Modal title".into(),
+                    ..Default::default()
+                }],
+                [120., 24.],
+                zoom,
+                false,
+                4096,
+                TextStyle {
+                    size: 16.,
+                    line_height: 24.,
+                    ..TextStyle::default()
+                },
+            )
+            .expect("a bitmap");
+        let want = [0, 1].map(|axis| exact.size[axis] as f32 * stretch[axis]);
+        let draws = view.draws(host, renderer, vec![item], 1.);
+        let shape = draws
+            .iter()
+            .find_map(|draw| match draw {
+                Draw::Shape(shape) => Some(shape.rect()),
+                _ => None,
+            })
+            .expect("the text quad");
+        ([shape[2], shape[3]], want)
+    }
+
+    fn text_host() -> Host {
+        let mut host = Host::new(
+            jsnir::apps::IMAGES.into(),
+            "{}".into(),
+            TextEngine::default(),
+        );
+        host.add_font(INTER.to_vec());
+        mounted(&mut host);
+        host
+    }
+
+    #[test]
+    fn text_at_nearby_zooms_rasterizes_once_and_keeps_its_size() {
+        let (mut host, mut renderer, mut view) = (text_host(), renderer(), View::default());
+        for zoom in [0.93, 0.95, 0.97] {
+            let (quad, want) = text_quad(
+                &mut view,
+                &mut host,
+                &mut renderer,
+                scaled_text(zoom, [1., 1.]),
+            );
+            for (got, want) in quad.iter().zip(want) {
+                assert!(
+                    (got - want).abs() <= 1.,
+                    "quad {quad:?} is not {want:?} at zoom {zoom}"
+                );
+            }
+        }
+        // All three draw from the bitmap of the step above them, 1.0.
+        assert_eq!(view.text_rasters, 1);
+    }
+
+    #[test]
+    fn text_at_zoom_one_is_rasterized_at_one() {
+        let (mut host, mut renderer, mut view) = (text_host(), renderer(), View::default());
+        let (quad, _) = text_quad(
+            &mut view,
+            &mut host,
+            &mut renderer,
+            scaled_text(1., [1., 1.]),
+        );
+        assert_eq!(view.text_rasters, 1);
+        // Drawn 1:1 with the bitmap the host makes at zoom 1: its width is the logical width, snapped.
+        let bitmap = host
+            .raster_text(
+                &[jsnir::tree::Span {
+                    text: "Modal title".into(),
+                    ..Default::default()
+                }],
+                [120., 24.],
+                1.,
+                false,
+                4096,
+                TextStyle {
+                    size: 16.,
+                    line_height: 24.,
+                    ..TextStyle::default()
+                },
+            )
+            .expect("a bitmap");
+        assert_eq!(quad[0], bitmap.size[0] as f32);
+        assert_eq!(quad[1], bitmap.size[1] as f32);
+    }
+
+    // `grid_host`, inside a box scaled by `scale`: its cells are drawn at `scale` times their logical size.
+    fn scaled_grid_host(scale: f32) -> Host {
+        let app = format!(
+            r#"
+            function App() {{
+                return h(Box, {{ style: {{ width: 200, height: 100 }}, paint: {{ scale: {scale} }} }},
+                    h(TextGrid, {{ source: "g", cellWidth: 10, cellHeight: 20,
+                        font: {{ family: "Inter", size: 20 }}, style: {{ width: 100, height: 40 }} }}));
+            }}
+            mount(App);
+        "#
+        );
+        let mut host = Host::new(
+            format!("{}\n{app}", jsnir::apps::SDK),
+            "{}".into(),
+            TextEngine::default(),
+        );
+        host.add_font(INTER.to_vec());
+        mounted(&mut host);
+        host.set_grid_size("g", 1, 1);
+        host
+    }
+
+    // The red coverage (R / 255, summed) of the glyph of a grid scaled by `scale`, and its grid's rectangle.
+    fn glyph_coverage(scale: f32) -> (f32, Rect) {
+        let mut host = scaled_grid_host(scale);
+        let (mut renderer, mut view) = (renderer(), View::default());
+        host.set_grid_rows("g", [(0, vec![cell("M", RED)])]);
+        let (rect, stride, bytes) = grid_pixels(&mut view, &mut host, &mut renderer);
+        assert_eq!(view.glyph_rasters, 1);
+        let (x0, y0) = (rect[0] as usize, rect[1] as usize);
+        // The cell and a margin past it, within the 200 x 100 target.
+        let coverage = (y0..(y0 + 30).min(100))
+            .flat_map(|y| (x0..(x0 + 15).min(200)).map(move |x| (x, y)))
+            .map(|(x, y)| f32::from(pixel(&bytes, stride, x, y)[0]) / 255.)
+            .sum();
+        (coverage, rect)
+    }
+
+    #[test]
+    fn a_glyph_in_a_scaled_grid_covers_its_scaled_cell() {
+        let (full, _) = glyph_coverage(1.);
+        let (scaled, _) = glyph_coverage(0.93);
+        assert!(full > 0., "the glyph drew nothing");
+        // Area scales with the square of the zoom: 0.93 * 0.93 = 0.865. Drawn at the unscaled size it would be 1.0.
+        let ratio = scaled / full;
+        assert!((0.80..0.93).contains(&ratio), "coverage ratio {ratio}");
+    }
+
+    #[test]
+    fn text_with_kx_neq_ky_still_stretches_to_its_rect() {
+        let (mut host, mut renderer, mut view) = (text_host(), renderer(), View::default());
+        for (zoom, stretch) in [(1., [1.5, 1.]), (0.93, [1.2, 1.])] {
+            let (quad, want) = text_quad(
+                &mut view,
+                &mut host,
+                &mut renderer,
+                scaled_text(zoom, stretch),
+            );
+            for (got, want) in quad.iter().zip(want) {
+                assert!(
+                    (got - want).abs() <= 1.,
+                    "quad {quad:?} is not {want:?} at {zoom}"
+                );
+            }
+        }
     }
 }

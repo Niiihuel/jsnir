@@ -260,6 +260,34 @@ fn layered_cards_script(count: usize) -> String {
     )
 }
 
+// A modal of 40 rows of 5 texts (200 texts) that enters at scale 1.22 and shrinks linearly to 1 over 1 s.
+fn animated_zoom_script() -> String {
+    format!(
+        "{}\n{}",
+        jsnir::apps::SDK,
+        r#"
+        function App() {
+            var rows = [];
+            for (var r = 0; r < 40; r++) {
+                var texts = [];
+                for (var c = 0; c < 5; c++) {
+                    texts.push(h(Text, { children: "Row " + r + " item " + c, font: { size: 13 }, paint: { color: 0xe2e8f0ff } }));
+                }
+                rows.push(h(Row, { style: { height: 18, gap: 12 } }, texts));
+            }
+            return h(Column, { style: { width: 900, height: 720, padding: 12, gap: 2 },
+                paint: {
+                    background: 0x1e293bff,
+                    radius: 12,
+                    starting: { scale: 1.22 },
+                    transitions: [{ property: "scale", duration: 1000, easing: "linear" }],
+                } }, rows);
+        }
+        mount(App);
+        "#
+    )
+}
+
 fn main() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
@@ -600,5 +628,35 @@ fn main() {
             churn_gpu,
             &info(churn_stats),
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Animated zoom: 200 texts in a modal scaling 1.22 -> 1 over 60 frames (~8 ms apart)
+    // -------------------------------------------------------------------------
+    {
+        renderer.clear_atlas();
+        let mut host = host_with_font(animated_zoom_script());
+        let mut view = View::default();
+        let mut view_times = Vec::with_capacity(60);
+        let mut gpu_times = Vec::with_capacity(60);
+        let mut draw_count = 0usize;
+        for _ in 0..60 {
+            let scene = host.frame(1280., 720., scale, max_side);
+            let t0 = Instant::now();
+            let draws = view.draws(&mut host, &mut renderer, scene.items, scale);
+            let t1 = Instant::now();
+            draw_count = draws.len();
+            renderer.draw(&target, size, scale, &draws);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+            let t2 = Instant::now();
+            view_times.push(t1 - t0);
+            gpu_times.push(t2 - t1);
+            host.poll();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let info = format!("items={draw_count}");
+        println!("\n=== 7. Animated zoom: 200 texts, scale 1.22 -> 1 over 60 frames ===");
+        print_stats("ANIMATED view.draws() (text cache)", view_times, &info);
+        print_stats("ANIMATED renderer.draw() + GPU wait", gpu_times, &info);
     }
 }
