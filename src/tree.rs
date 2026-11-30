@@ -206,6 +206,37 @@ contract_struct! {
         bezier: Option<[f32; 4]>,
         /// Fraction of the eased progress during which the value holds its start (a keyframe at that offset).
         hold: f32,
+        /// A physical spring instead of `duration`, `easing` and `bezier`, which it replaces.
+        spring: Option<Spring>,
+    }
+}
+contract_struct! {
+    /// A damped spring `mass·x'' + damping·x' + stiffness·x = 0`, in SI units: time in seconds, so `stiffness` is per
+    /// second squared and `damping` in kg/s for a unit mass. `velocity` (property units per second) is the start speed
+    /// when the spring starts from rest. The value rests once its displacement and its speed are both below `restDelta`.
+    pub struct Spring as "Spring" {
+        stiffness: f32,
+        damping: f32,
+        mass: f32,
+        velocity: f32,
+        rest_delta: f32,
+    }
+}
+impl Spring {
+    fn valid(&self) -> bool {
+        [
+            self.stiffness,
+            self.damping,
+            self.mass,
+            self.velocity,
+            self.rest_delta,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            && self.stiffness > 0.
+            && self.mass > 0.
+            && self.damping >= 0.
+            && self.rest_delta >= 0.
     }
 }
 contract_struct! {
@@ -631,10 +662,9 @@ impl Paint {
                 .flat_map(|v| [v.height, v.width])
                 .flatten()
                 .all(|v| v >= 0.)
-            && self
-                .transitions
-                .iter()
-                .all(|t| t.duration >= 0. && t.delay >= 0.)
+            && self.transitions.iter().all(|t| {
+                t.duration >= 0. && t.delay >= 0. && t.spring.as_ref().is_none_or(Spring::valid)
+            })
             && self.animations.iter().flatten().all(Animation::valid)
     }
 }
@@ -771,6 +801,18 @@ contract_enum! {
         Icon { icon: Icon, size: f32, stroke: f32, (default) style: Style, (default) paint: Arc<Paint> },
         /// An image the embedding program supplied with `Host::set_image`, stretched to its box. `paint.radius` rounds its corners and `paint.color` multiplies it (white glyphs become that color). Nothing is drawn while the source is missing.
         Image { source: String, (default) style: Style, (default) paint: Arc<Paint> },
+        /// Cells the embedding program supplies with `Host::set_grid_rows` under `source`. Each cell is `cell_width` ×
+        /// `cell_height` logical pixels, glyphs on the cell's baseline. The box is laid out like any other. No children.
+        TextGrid {
+            source: String,
+            cell_width: f32,
+            cell_height: f32,
+            (default) font: Font,
+            (default) style: Style,
+            (default) paint: Arc<Paint>,
+            /// Callback for a click or tap. 0: not pressable.
+            (default) press: u16,
+        },
     }
 }
 contract_enum! {
@@ -841,6 +883,7 @@ pub(crate) fn ts_decls() -> String {
         Style::ts_decl(),
         Property::ts_decl(),
         Easing::ts_decl(),
+        Spring::ts_decl(),
         Transition::ts_decl(),
         Keyframe::ts_decl(),
         Animation::ts_decl(),
@@ -875,7 +918,8 @@ impl Node {
             | Node::Input { style, .. }
             | Node::Box { style, .. }
             | Node::Icon { style, .. }
-            | Node::Image { style, .. } => Some(style),
+            | Node::Image { style, .. }
+            | Node::TextGrid { style, .. } => Some(style),
             Node::Label { .. } | Node::Button { .. } => None,
         }
     }
@@ -887,7 +931,8 @@ impl Node {
             | Node::Input { style, .. }
             | Node::Box { style, .. }
             | Node::Icon { style, .. }
-            | Node::Image { style, .. } => Some(style),
+            | Node::Image { style, .. }
+            | Node::TextGrid { style, .. } => Some(style),
             Node::Label { .. } | Node::Button { .. } => None,
         }
     }
@@ -898,7 +943,8 @@ impl Node {
             | Node::Input { paint, .. }
             | Node::Box { paint, .. }
             | Node::Icon { paint, .. }
-            | Node::Image { paint, .. } => Some(paint),
+            | Node::Image { paint, .. }
+            | Node::TextGrid { paint, .. } => Some(paint),
             _ => None,
         }
     }
@@ -908,7 +954,8 @@ impl Node {
             | Node::Input { paint, .. }
             | Node::Box { paint, .. }
             | Node::Icon { paint, .. }
-            | Node::Image { paint, .. } => Some(paint),
+            | Node::Image { paint, .. }
+            | Node::TextGrid { paint, .. } => Some(paint),
             _ => None,
         }
     }
@@ -1218,6 +1265,10 @@ impl Tree {
                     {
                         return Err("invalid_icon");
                     }
+                    if matches!(node, Node::TextGrid { cell_width, cell_height, .. } if !(cell_width.is_finite() && *cell_width > 0. && cell_height.is_finite() && *cell_height > 0.))
+                    {
+                        return Err("invalid_text_grid");
+                    }
                     created.insert(*id, Some(node));
                 }
                 (Op::Move { id, before }, false) => {
@@ -1255,7 +1306,7 @@ impl Tree {
                     }
                 }
                 (Op::SetSource { id, .. }, false) => {
-                    if !matches!(find(&self.nodes, &created, *id), Some(Node::Image { .. })) {
+                    if !matches!(find(&self.nodes, &created, *id), Some(Node::Image { .. } | Node::TextGrid { .. })) {
                         return Err("invalid_node");
                     }
                 }
@@ -1393,7 +1444,7 @@ impl Tree {
                     }
                 }
                 Op::SetSource { id, source: new } => {
-                    if let Some(Node::Image { source, .. }) = self.nodes.get_mut(&id) {
+                    if let Some(Node::Image { source, .. } | Node::TextGrid { source, .. }) = self.nodes.get_mut(&id) {
                         *source = new;
                     }
                 }
@@ -1547,7 +1598,7 @@ impl Tree {
                     }
                 }
                 Op::SetSource { id, source: new } => {
-                    if let Some(Node::Image { source, .. }) = self.nodes.get_mut(id) {
+                    if let Some(Node::Image { source, .. } | Node::TextGrid { source, .. }) = self.nodes.get_mut(id) {
                         source.clone_from(new);
                     }
                 }
@@ -2304,6 +2355,49 @@ mod tests {
                 paint: Arc::default()
             }
         );
+    }
+
+    #[test]
+    fn text_grid_needs_a_positive_finite_cell_and_takes_a_new_source() {
+        let grid = |cell_width: f32, cell_height: f32| Op::Create {
+            id: 1,
+            parent: None,
+            before: None,
+            node: Node::TextGrid {
+                source: "a".into(),
+                cell_width,
+                cell_height,
+                font: Font::default(),
+                style: Style::default(),
+                paint: Arc::default(),
+                press: 0,
+            },
+        };
+        for (w, h) in [(0., 18.), (8., -1.), (f32::NAN, 18.), (8., f32::INFINITY)] {
+            assert_eq!(
+                Tree::default().apply(Batch {
+                    base: 0,
+                    ops: vec![grid(w, h)]
+                }),
+                Err("invalid_text_grid"),
+                "cell {w} x {h}"
+            );
+        }
+        let mut t = Tree::default();
+        t.apply(Batch {
+            base: 0,
+            ops: vec![grid(8., 18.)],
+        })
+        .unwrap();
+        t.apply(Batch {
+            base: 1,
+            ops: vec![Op::SetSource {
+                id: 1,
+                source: "b".into(),
+            }],
+        })
+        .unwrap();
+        assert!(matches!(&t.nodes[&1], Node::TextGrid { source, .. } if source == "b"));
     }
 
     #[test]

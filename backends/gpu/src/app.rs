@@ -9,7 +9,7 @@ use crate::{
 };
 use jsnir::{
     editor::EditorEvent,
-    host::{Cursor, DevError, Host},
+    host::{Cursor, DevError, GridCell, Host, PixelFormat},
 };
 use std::{
     path::{Path, PathBuf},
@@ -517,6 +517,25 @@ impl ApplicationHandler<AppEvent> for AppWindow {
                 Message::PushKeyed { key, text } => self.host.push_keyed(key, text),
                 Message::Image { source, rgba, size } => self.host.set_image(source, rgba, size),
                 Message::RemoveImage(source) => self.host.remove_image(&source),
+                Message::CreateDynamicImage {
+                    source,
+                    size,
+                    format,
+                } => self.host.create_dynamic_image(source, size, format),
+                Message::GridSize { source, cols, rows } => {
+                    self.host.set_grid_size(&source, cols, rows)
+                }
+                Message::GridRows { source, rows } => self.host.set_grid_rows(&source, rows),
+                Message::RemoveGrid(source) => self.host.remove_grid(&source),
+                Message::UpdateDynamicImage {
+                    source,
+                    rect,
+                    pixels,
+                } => {
+                    if let Err(error) = self.host.update_dynamic_image(&source, rect, &pixels) {
+                        eprintln!("jsnir: dynamic image update rejected: {error}");
+                    }
+                }
                 Message::Font(bytes) => self.host.add_font(bytes),
                 Message::DefaultFamily(family) => self.host.set_default_family(family),
                 Message::ReducedMotion(on) => self.host.set_reduced_motion(on),
@@ -566,11 +585,14 @@ impl ApplicationHandler<AppEvent> for AppWindow {
             self.wake = None;
             self.request_redraw();
         }
-        // While the app owes answers or timers are pending, look again soon.
-        if self.wake.is_none() && self.host.busy() {
-            self.wake = Some(now + Duration::from_millis(4));
+        // Applies due timers and answers that arrived; draws only when the scene changed.
+        if self.host.poll() {
+            self.request_redraw();
         }
-        events.set_control_flow(self.wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        // Sleeps until the host's next timer or in-flight reply, or the next app batch wakes the loop.
+        let host_wake = self.host.next_deadline();
+        let wake = [self.wake, host_wake].into_iter().flatten().min();
+        events.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
@@ -611,6 +633,10 @@ pub fn open(
     }
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let waker = proxy.clone();
+    host.set_waker(move || {
+        let _ = waker.send_event(AppEvent::Pusher);
+    });
     host.poll();
     if focus {
         host.focus_first_input();
@@ -630,6 +656,10 @@ pub fn open_with(
 ) -> Result<()> {
     let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
+    let waker = proxy.clone();
+    host.set_waker(move || {
+        let _ = waker.send_event(AppEvent::Pusher);
+    });
     let (tx, inbox) = channel();
     let shared = Arc::<Shared>::default();
     start(Pusher {
@@ -658,6 +688,28 @@ enum Message {
         size: [u32; 2],
     },
     RemoveImage(String),
+    CreateDynamicImage {
+        source: String,
+        size: [u32; 2],
+        format: PixelFormat,
+    },
+    GridSize {
+        source: String,
+        cols: u16,
+        rows: u16,
+    },
+    // Coalesced per (source, row) by `coalesce_grid_rows`: only the newest update of a row survives a burst.
+    GridRows {
+        source: String,
+        rows: Vec<(u16, Vec<GridCell>)>,
+    },
+    RemoveGrid(String),
+    // Never coalesced: each update is a change to the image, applied in order.
+    UpdateDynamicImage {
+        source: String,
+        rect: [u32; 4],
+        pixels: Vec<u8>,
+    },
     Font(Vec<u8>),
     DefaultFamily(String),
     ReducedMotion(bool),
@@ -749,6 +801,47 @@ impl Pusher {
     pub fn remove_image(&self, source: String) -> bool {
         self.send(Message::RemoveImage(source))
     }
+    /// Creates or replaces the dynamic image `source` (`Host::create_dynamic_image`).
+    pub fn create_dynamic_image(
+        &self,
+        source: String,
+        size: [u32; 2],
+        format: PixelFormat,
+    ) -> bool {
+        self.send(Message::CreateDynamicImage {
+            source,
+            size,
+            format,
+        })
+    }
+    /// Sets the size of the `TextGrid` `source` in cells (`Host::set_grid_size`).
+    pub fn grid_size(&self, source: impl Into<String>, cols: u16, rows: u16) -> bool {
+        self.send(Message::GridSize {
+            source: source.into(),
+            cols,
+            rows,
+        })
+    }
+    /// Replaces whole rows of the `TextGrid` `source` (`Host::set_grid_rows`). Within a burst, only the newest update of
+    /// each row is applied.
+    pub fn grid_rows(&self, source: impl Into<String>, rows: Vec<(u16, Vec<GridCell>)>) -> bool {
+        self.send(Message::GridRows {
+            source: source.into(),
+            rows,
+        })
+    }
+    /// Stops drawing the `TextGrid` `source` (`Host::remove_grid`).
+    pub fn remove_grid(&self, source: impl Into<String>) -> bool {
+        self.send(Message::RemoveGrid(source.into()))
+    }
+    /// Updates a rectangle of the dynamic image `source` (`Host::update_dynamic_image`). Updates keep their order.
+    pub fn update_dynamic_image(&self, source: String, rect: [u32; 4], pixels: Vec<u8>) -> bool {
+        self.send(Message::UpdateDynamicImage {
+            source,
+            rect,
+            pixels,
+        })
+    }
     /// Loads a TTF or OTF font file for `Font.family` (`Host::add_font`).
     pub fn font(&self, bytes: Vec<u8>) -> bool {
         self.send(Message::Font(bytes))
@@ -799,9 +892,34 @@ impl Pusher {
     }
 }
 
+/// Drops grid rows that a later update of the same `(source, row)` in the burst replaces. Other messages keep their order.
+fn coalesce_grid_rows(messages: Vec<Message>) -> Vec<Message> {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = Vec::with_capacity(messages.len());
+    for message in messages.into_iter().rev() {
+        match message {
+            Message::GridRows { source, rows } => {
+                let mut rows: Vec<_> = rows
+                    .into_iter()
+                    .rev()
+                    .filter(|(row, _)| seen.insert((source.clone(), *row)))
+                    .collect();
+                if !rows.is_empty() {
+                    rows.reverse();
+                    kept.push(Message::GridRows { source, rows });
+                }
+            }
+            other => kept.push(other),
+        }
+    }
+    kept.reverse();
+    kept
+}
+
 /// Drops superseded `Message::PushKeyed` entries in a drained burst while preserving
 /// chronological order relative to all other messages (`Push`, `Image`, `Reload`, etc.).
 fn coalesce_messages(messages: Vec<Message>) -> Vec<Message> {
+    let messages = coalesce_grid_rows(messages);
     let keyed_count = messages
         .iter()
         .filter(|m| matches!(m, Message::PushKeyed { .. }))
@@ -895,6 +1013,43 @@ mod tests {
         shared.set_scale(1.5);
         assert_eq!(shared.scale(), 1.5);
         assert_eq!(*seen.lock().unwrap(), [1.5]);
+    }
+
+    #[test]
+    fn coalesce_grid_rows_keeps_only_the_newest_update_of_each_row() {
+        let cell = |text: &str| GridCell {
+            text: text.into(),
+            fg: [255; 4],
+            bg: None,
+            flags: Default::default(),
+            underline: None,
+        };
+        let messages = vec![
+            Message::GridRows {
+                source: "g".into(),
+                rows: vec![(0, vec![cell("a")]), (1, vec![cell("b")])],
+            },
+            Message::GridRows {
+                source: "other".into(),
+                rows: vec![(0, vec![cell("x")])],
+            },
+            Message::GridRows {
+                source: "g".into(),
+                rows: vec![(1, vec![cell("c")]), (1, vec![cell("d")])],
+            },
+        ];
+        let summary: Vec<String> = coalesce_messages(messages)
+            .into_iter()
+            .map(|m| match m {
+                Message::GridRows { source, rows } => rows
+                    .into_iter()
+                    .map(|(row, cells)| format!("{source}:{row}={}", cells[0].text))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => "other".into(),
+            })
+            .collect();
+        assert_eq!(summary, ["g:0=a", "other:0=x", "g:1=d"]);
     }
 
     #[test]

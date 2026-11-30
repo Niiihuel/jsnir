@@ -166,6 +166,21 @@ pub enum Item {
         round_clip: Option<(Rect, Corners)>,
         mask: Option<(ImageData, Rect)>,
     },
+    /// The cells of a `TextGrid`, in `rect` (its box). `cell` is the logical size of a cell (device size: `cell * zoom`
+    /// stretched by `stretch`), `font` the node's font. `opacity` and `brightness` multiply the colors, as the other items' do.
+    /// `grid` shares its rows with the host.
+    Grid {
+        rect: Rect,
+        cell: [f32; 2],
+        font: TextStyle,
+        zoom: f32,
+        stretch: [f32; 2],
+        opacity: f32,
+        brightness: f32,
+        clip: Rect,
+        round_clip: Option<(Rect, Corners)>,
+        grid: Arc<GridSnapshot>,
+    },
     /// The focused field's text, selection and caret.
     Editor {
         rect: Rect,
@@ -179,13 +194,115 @@ pub enum Item {
     },
 }
 
-/// Pixels set with `Host::set_image`. Straight RGBA8, shared, so a frame copies no pixels.
+/// The byte order of a dynamic image's pixels. Both are premultiplied; `Bgra8` is what browsers and capture APIs produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgba8,
+    Bgra8,
+}
+
+/// Pixels set with `Host::set_image` (straight RGBA8) or `Host::create_dynamic_image` (its `format`, premultiplied).
+/// Shared, so a frame copies no pixels.
 #[derive(Debug, Clone)]
 pub struct ImageData {
     pub rgba: Arc<[u8]>,
     pub size: [u32; 2],
-    /// Changes with every `set_image`, so a backend that caches by it uploads a replaced image again.
+    /// Changes with every `set_image` and `create_dynamic_image`, never with an update: a backend that caches by it
+    /// keeps one texture per dynamic image and catches it up to `seq`.
     pub generation: u64,
+    pub format: PixelFormat,
+    dynamic: bool,
+    /// Updates applied so far (0 for a static image). `rgba` holds the pixels at this `seq`.
+    pub seq: u64,
+    /// The oldest update before `regions`: `regions` covers `(base_seq, seq]`. A view that applied an older update
+    /// than this one cannot catch up from `regions` and writes `rgba` whole.
+    pub base_seq: u64,
+    /// The rectangles of the updates `(base_seq, seq]`, in order. Their pixels are in `rgba`.
+    pub regions: Arc<[ImageRegion]>,
+}
+
+impl ImageData {
+    /// Whether `Host::create_dynamic_image` made it, so its updates are numbered by `seq`.
+    pub fn is_dynamic(&self) -> bool {
+        self.dynamic
+    }
+
+    /// The pixels of `rect` (`[x, y, w, h]`, in the image's format), copied out of `rgba` row by row.
+    pub fn region_pixels(&self, rect: [u32; 4]) -> Vec<u8> {
+        let [x, y, w, h] = rect;
+        let row = self.size[0] as usize * 4;
+        let (x, w) = (x as usize * 4, w as usize * 4);
+        (y as usize..(y + h) as usize)
+            .flat_map(|y| &self.rgba[y * row + x..y * row + x + w])
+            .copied()
+            .collect()
+    }
+}
+
+/// The rectangle `[x, y, w, h]` that update `seq` of a dynamic image changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageRegion {
+    pub seq: u64,
+    pub rect: [u32; 4],
+}
+
+// Updates whose rectangles a dynamic image keeps. A view further behind than these writes the whole image.
+const DYNAMIC_HISTORY: usize = 8;
+
+/// Style bits of a `GridCell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CellFlags(pub u16);
+
+impl CellFlags {
+    pub const BOLD: Self = Self(1 << 0);
+    pub const ITALIC: Self = Self(1 << 1);
+    pub const UNDERLINE: Self = Self(1 << 2);
+    pub const STRIKE: Self = Self(1 << 3);
+    pub const DIM: Self = Self(1 << 4);
+    /// The cell holds a wide grapheme that occupies this cell and the next.
+    pub const WIDE: Self = Self(1 << 5);
+    /// The second cell of a `WIDE` one. It draws nothing of its own.
+    pub const WIDE_SPACER: Self = Self(1 << 6);
+
+    /// Whether every bit of `flags` is set.
+    pub fn contains(self, flags: Self) -> bool {
+        self.0 & flags.0 == flags.0
+    }
+}
+
+impl std::ops::BitOr for CellFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// One cell of a `TextGrid`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridCell {
+    /// One grapheme; "" is an empty cell.
+    pub text: String,
+    pub fg: Rgba,
+    /// `None` is transparent: the node's paint shows through.
+    pub bg: Option<Rgba>,
+    pub flags: CellFlags,
+    pub underline: Option<Rgba>,
+}
+
+/// One row of a `TextGrid`. `version` is new whenever the row is replaced, so a backend can cache what it drew for
+/// a row by `(version, scale)`. All rows draw from one counter, so no two rows ever share a version.
+#[derive(Debug, PartialEq)]
+pub struct GridRow {
+    pub version: u64,
+    pub cells: Arc<[GridCell]>,
+}
+
+/// The rows of one `TextGrid` source. A frame shares them by `Arc`: rows the host did not replace are not copied.
+#[derive(Debug, Clone, Default)]
+pub struct GridSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub rows_data: Vec<Arc<GridRow>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -739,6 +856,15 @@ impl LeavingChannel {
         if elapsed <= 0. {
             return self.from;
         }
+        if let Some(spring) = &self.transition.spring {
+            return crate::motion::spring_rest_value(
+                spring,
+                self.from,
+                self.to,
+                f64::from(elapsed),
+            )
+            .unwrap_or(self.to);
+        }
         if self.transition.duration <= 0. || elapsed >= self.transition.duration {
             return self.to;
         }
@@ -747,7 +873,11 @@ impl LeavingChannel {
     }
 
     fn end_offset_ms(&self) -> f64 {
-        f64::from(self.transition.delay.max(0.) + self.transition.duration.max(0.))
+        let delay = f64::from(self.transition.delay.max(0.));
+        match &self.transition.spring {
+            Some(spring) => delay + crate::motion::spring_settle_ms(spring, self.from, self.to),
+            None => delay + f64::from(self.transition.duration.max(0.)),
+        }
     }
 }
 
@@ -781,6 +911,10 @@ fn plan_leaving(id: u16, paint: &Paint, reduced_motion: bool) -> Option<LeavingP
     let pick = |prop: Property, target: Option<f32>| -> Option<(f32, Transition)> {
         let to = target?;
         let tr = transition(paint, prop)?.clone();
+        // A spring has no duration: it leaves until it settles, and under reduced motion it snaps.
+        if tr.spring.is_some() {
+            return (!reduced_motion).then_some((to, tr));
+        }
         if tr.delay.max(0.) + tr.duration.max(0.) <= 0. {
             return None;
         }
@@ -1007,6 +1141,41 @@ fn transform_leaving_item(
                 .as_ref()
                 .map(|(img, mrect)| (img.clone(), xform_rect(*mrect, center, delta, scale))),
         },
+        Item::Grid {
+            rect,
+            cell,
+            font,
+            zoom,
+            stretch,
+            opacity,
+            brightness,
+            clip,
+            round_clip,
+            grid,
+        } => {
+            let k = [zoom * stretch[0] * scale[0], zoom * stretch[1] * scale[1]];
+            let (new_zoom, new_stretch) = scale_zoom_stretch(k);
+            Item::Grid {
+                rect: xform_rect(*rect, center, delta, scale),
+                // `cell` stays in logical pixels: `zoom` and `stretch` carry the scale, as for `Text`.
+                cell: *cell,
+                font: font.clone(),
+                zoom: new_zoom,
+                stretch: new_stretch,
+                opacity: *opacity,
+                brightness: *brightness,
+                clip: xform_clip(*clip, parent_clip, child_owned_clip, center, delta, scale),
+                round_clip: xform_round_clip(
+                    *round_clip,
+                    parent_round_clip,
+                    child_owned_round,
+                    center,
+                    delta,
+                    scale,
+                ),
+                grid: Arc::clone(grid),
+            }
+        }
         Item::Text {
             rect,
             text,
@@ -1303,6 +1472,9 @@ pub struct Host {
     pending: u16,
     // Bounded wait budget for `poll()`: lets fast JS replies land in the same frame without holding slow frames.
     wait_budget: Duration,
+    // Bumped by every change that the next frame must draw. `poll` reports it against `polled_version`.
+    scene_version: u64,
+    polled_version: u64,
     sent_at: Option<Instant>,
     layout: Layout,
     // Nodes with a height transition, height variant, or height keyframe animation, tracked incrementally.
@@ -1379,6 +1551,9 @@ pub struct Host {
     pending_drag_move: Option<[f32; 2]>,
     drag_moves_inflight: u16,
     images: HashMap<String, ImageData>,
+    grids: HashMap<String, Arc<GridSnapshot>>,
+    // Feeds `GridRow::version`. Shared by every row, so a version is never reused.
+    grid_generation: u64,
     image_generation: u64,
     // Changes with every font change: a backend drops the text bitmaps it made with the old fonts.
     font_epoch: u64,
@@ -1479,6 +1654,12 @@ impl Host {
         self.wait_budget = budget;
     }
 
+    /// Calls `wake` on the app thread after each batch it sends, so an event loop that sleeps until `next_deadline`
+    /// still runs `poll` when a slow reply lands. Only the first call takes effect.
+    pub fn set_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.bridge.wake.set(Box::new(wake));
+    }
+
     /// Exposes `jsnirRequest(json)` to an embedded app on the default QuickJS-ng engine.
     /// The handler runs on the app thread.
     #[cfg(feature = "engine-quickjs")]
@@ -1572,6 +1753,8 @@ impl Host {
             bridge,
             pending: 0,
             wait_budget,
+            scene_version: 0,
+            polled_version: 0,
             sent_at: None,
             layout: Layout::default(),
             sized_nodes: HashSet::new(),
@@ -1624,6 +1807,8 @@ impl Host {
             pending_drag_move: None,
             drag_moves_inflight: 0,
             images: HashMap::new(),
+            grids: HashMap::new(),
+            grid_generation: 0,
             image_generation: 0,
             font_epoch: 0,
             hide_caret: false,
@@ -1712,6 +1897,7 @@ impl Host {
             if let Some(auto) = &mut list.auto { auto.ready = false; }
         }
         list.edited.extend(changed.iter().filter(|key| list.resident.contains(key)).copied());
+        self.invalidate();
         for key in removed { self.unbind_virtual_row(id, key); }
         true
     }
@@ -1746,6 +1932,7 @@ impl Host {
                 self.detach_virtual_row(row);
             }
         }
+        self.invalidate();
         let entry = self.virtual_lists.entry(node).or_default();
         *entry = (
             generation,
@@ -1789,6 +1976,7 @@ impl Host {
             return false;
         };
         auto.requested = Some(offset);
+        self.invalidate();
         true
     }
 
@@ -1816,6 +2004,7 @@ impl Host {
         }
         list.bindings.insert(key, row);
         self.bound_rows.insert(row, (id.node, key));
+        self.invalidate();
         self.layout.attach_row(&self.tree, row);
         true
     }
@@ -1828,6 +2017,7 @@ impl Host {
         else {
             return false;
         };
+        self.invalidate();
         self.detach_virtual_row(row);
         true
     }
@@ -1933,6 +2123,7 @@ impl Host {
             return false;
         }
         list.follow_tail = matches!(offset, ListOffset::Tail);
+        self.invalidate();
         true
     }
 
@@ -1981,6 +2172,7 @@ impl Host {
             }
             self.unbind_virtual_row(id, key);
         }
+        self.invalidate();
         true
     }
 
@@ -2149,12 +2341,34 @@ impl Host {
         self.clock.elapsed().as_secs_f64() * 1e3
     }
 
-    /// Whether events are waiting for an answer from the app, or timers are due: keep polling.
+    /// Whether work is pending: an answer is awaited, a timer is queued, or events wait in the backlog. This is not a
+    /// request to draw; `poll`'s result and `next_deadline` say when a frame is needed.
     pub fn busy(&self) -> bool {
         self.pending > 0
             || !self.timers.is_empty()
             || !self.backlog.is_empty()
             || self.pending_drag_move.is_some()
+    }
+
+    /// The earliest moment `poll` must run again without new input: the nearest timer, or the `wait_budget` deadline of
+    /// an in-flight request. `None` when nothing is pending. A caret does not blink here, so it adds no deadline.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let timer = self
+            .timers
+            .iter()
+            .map(|(at, _)| *at)
+            .reduce(f64::min)
+            .map(|at| self.clock + Duration::from_secs_f64(at.max(0.) / 1e3));
+        let reply = self
+            .sent_at
+            .filter(|_| self.pending > 0 && !self.wait_budget.is_zero())
+            .map(|sent| sent + self.wait_budget);
+        [timer, reply].into_iter().flatten().min()
+    }
+
+    // Marks the scene as changed, so the next `poll` reports it. Call it at every change a frame would draw.
+    fn invalidate(&mut self) {
+        self.scene_version += 1;
     }
 
     fn has_inflight_reload(&self) -> bool {
@@ -2271,6 +2485,7 @@ impl Host {
     /// Enables showing reload errors automatically in the native error overlay.
     pub fn enable_dev_overlay(&mut self, enabled: bool) {
         self.dev_overlay_enabled = enabled;
+        self.invalidate();
         if !enabled {
             self.dev_error = None;
         }
@@ -2279,6 +2494,7 @@ impl Host {
     /// Shows or clears the native development error overlay above the app.
     pub fn set_dev_error(&mut self, error: Option<DevError>) {
         self.dev_error = error;
+        self.invalidate();
     }
 
     /// The currently displayed development error overlay, if any.
@@ -2294,6 +2510,7 @@ impl Host {
     /// Turns reduced motion on or off. While it is on, infinite keyframe animations do not run.
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
+        self.invalidate();
     }
 
     /// Sets the pixels that a `Node::Image` with this `source` draws. `rgba` is straight RGBA8, `size` in pixels.
@@ -2309,8 +2526,96 @@ impl Host {
             rgba: rgba.into(),
             size,
             generation: self.image_generation,
+            format: PixelFormat::Rgba8,
+            dynamic: false,
+            seq: 0,
+            base_seq: 0,
+            regions: Vec::new().into(),
         };
         self.images.insert(source, image);
+        self.invalidate();
+    }
+
+    /// Creates a transparent image of `size` pixels that `update_dynamic_image` changes in place. A `Node::Image`
+    /// with this `source` draws it. Creating again replaces it, with a new texture and no old updates. Its pixels
+    /// are used as they are: premultiplied alpha, so opaque sources need nothing special.
+    pub fn create_dynamic_image(&mut self, source: String, size: [u32; 2], format: PixelFormat) {
+        assert!(
+            size[0] > 0 && size[1] > 0,
+            "a dynamic image needs pixels: {size:?}"
+        );
+        self.image_generation += 1;
+        let image = ImageData {
+            rgba: vec![0; 4 * size[0] as usize * size[1] as usize].into(),
+            size,
+            generation: self.image_generation,
+            format,
+            dynamic: true,
+            seq: 0,
+            base_seq: 0,
+            regions: Vec::new().into(),
+        };
+        self.images.insert(source, image);
+        self.invalidate();
+    }
+
+    /// Copies `pixels` (tightly packed, `rect` = `[x, y, w, h]` in the image's format) into `rect` of the dynamic
+    /// image `source`. The next frame writes them into its texture, in call order. Nothing is applied on error.
+    pub fn update_dynamic_image(
+        &mut self,
+        source: &str,
+        rect: [u32; 4],
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        let image = self
+            .images
+            .get_mut(source)
+            .filter(|image| image.is_dynamic())
+            .ok_or_else(|| format!("no dynamic image named {source:?}"))?;
+        let [x, y, w, h] = rect;
+        let [width, height] = image.size;
+        if x as u64 + w as u64 > width as u64 || y as u64 + h as u64 > height as u64 {
+            return Err(format!(
+                "{rect:?} is outside the {width}x{height} image {source:?}"
+            ));
+        }
+        if pixels.len() != 4 * w as usize * h as usize {
+            let needed = 4 * w as usize * h as usize;
+            return Err(format!(
+                "{rect:?} needs {needed} bytes, got {}",
+                pixels.len()
+            ));
+        }
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        // The pixels land in `rgba` now, so a frame copies rectangles out of it and the image is never stale.
+        if Arc::get_mut(&mut image.rgba).is_none() {
+            image.rgba = image.rgba.as_ref().into();
+        }
+        let shadow = Arc::get_mut(&mut image.rgba).expect("unshared after the copy above");
+        let (row, span) = (4 * width as usize, 4 * w as usize);
+        for (i, src) in pixels.chunks_exact(span).enumerate() {
+            let at = (y as usize + i) * row + 4 * x as usize;
+            shadow[at..at + span].copy_from_slice(src);
+        }
+        image.seq += 1;
+        let mut history = image.regions.to_vec();
+        history.push(ImageRegion {
+            seq: image.seq,
+            rect,
+        });
+        let area: u64 = history.iter().map(|r| r.rect[2] as u64 * r.rect[3] as u64).sum();
+        if area > width as u64 * height as u64 {
+            // Past the image's area, the rectangles cost more than the whole image: keep none.
+            history.clear();
+            image.base_seq = image.seq;
+        } else if history.len() > DYNAMIC_HISTORY {
+            image.base_seq = history.remove(0).seq;
+        }
+        image.regions = history.into();
+        self.invalidate();
+        Ok(())
     }
 
     /// Loads a TTF or OTF font, which text can then name with `Font.family`. Text on screen switches to it.
@@ -2327,6 +2632,7 @@ impl Host {
 
     // Text measured or drawn with the old fonts is stale: measure it again, and let backends drop their bitmaps.
     fn fonts_changed(&mut self) {
+        self.invalidate();
         self.font_epoch += 1;
         self.editor.fonts_changed();
         self.editor_key = None;
@@ -2352,12 +2658,68 @@ impl Host {
     /// Stops drawing the image with this `source`; nodes that name it draw nothing.
     pub fn remove_image(&mut self, source: &str) {
         self.images.remove(source);
+        self.invalidate();
+    }
+
+    /// Sets the size of the `TextGrid` with this `source`, in cells. Rows past `rows` are dropped and new rows are
+    /// empty. Cells past `cols` are not drawn.
+    pub fn set_grid_size(&mut self, source: &str, cols: u16, rows: u16) {
+        let grid = Arc::make_mut(
+            self.grids
+                .entry(source.to_owned())
+                .or_insert_with(Default::default),
+        );
+        grid.cols = cols;
+        grid.rows = rows;
+        grid.rows_data.truncate(rows as usize);
+        while grid.rows_data.len() < rows as usize {
+            self.grid_generation += 1;
+            grid.rows_data.push(Arc::new(GridRow {
+                version: self.grid_generation,
+                cells: Arc::from(Vec::new()),
+            }));
+        }
+        self.invalidate();
+    }
+
+    /// Replaces whole rows of the `TextGrid` with this `source`. Only those rows change: the others keep their `Arc`s.
+    /// Rows beyond the grid's size, or any row of an unknown source, are ignored.
+    pub fn set_grid_rows(
+        &mut self,
+        source: &str,
+        rows: impl IntoIterator<Item = (u16, Vec<GridCell>)>,
+    ) {
+        let Some(grid) = self.grids.get_mut(source) else {
+            return;
+        };
+        let mut changed = false;
+        for (row, cells) in rows {
+            let Some(slot) = Arc::make_mut(grid).rows_data.get_mut(row as usize) else {
+                continue;
+            };
+            self.grid_generation += 1;
+            *slot = Arc::new(GridRow {
+                version: self.grid_generation,
+                cells: cells.into(),
+            });
+            changed = true;
+        }
+        if changed {
+            self.invalidate();
+        }
+    }
+
+    /// Stops drawing the `TextGrid` with this `source`; nodes that name it draw nothing.
+    pub fn remove_grid(&mut self, source: &str) {
+        self.grids.remove(source);
+        self.invalidate();
     }
 
     /// Fires due timers and applies the batches that arrived. When an event was just sent within
     /// `wait_budget` (default 800 µs), waits up to that deadline so fast JS answers land in the current frame
     /// without delaying frames when JS is slow.
-    pub fn poll(&mut self) {
+    /// Returns whether anything that changes the next frame happened since the previous call.
+    pub fn poll(&mut self) -> bool {
         let now = self.now();
         let guards = &self.callback_guards;
         let (due, waiting): (Vec<_>, Vec<_>) = self
@@ -2421,10 +2783,14 @@ impl Host {
             self.sent_at = None;
         }
         self.flush_drag_move();
+        let changed = self.scene_version != self.polled_version;
+        self.polled_version = self.scene_version;
+        changed
     }
 
     // Applies the batch of a reload. The old tree's native state is kept only if the new code loaded and `preserve_state` is true.
     fn receive_reload(&mut self, batch: Arc<Batch>, preserve_state: bool) {
+        self.invalidate();
         // The app sends the outcome before the batch that carries it.
         let outcome = self
             .bridge
@@ -2707,12 +3073,17 @@ impl Host {
             });
         }
         drop(exit_paint_override);
+        // An empty batch changes nothing on screen, so it does not count as a scene change.
+        let changed = !batch.ops.is_empty();
         let result = self.tree.apply_shared(batch);
         // The answer goes first: whatever the UI publishes next depends on this batch.
         let _ = self.bridge.log.send(Log::Answer(result.is_ok()));
         if let Err(e) = result {
             eprintln!("batch rejected ({e})");
             return false;
+        }
+        if changed {
+            self.invalidate();
         }
         if !exit_plans.is_empty() {
             let now = self.now();
@@ -2963,6 +3334,7 @@ impl Host {
             let is_primary = match self.tree.nodes.get(&node)? {
                 Node::Input { .. } | Node::Box { disabled: true, .. } => true,
                 Node::Box { press, drag, .. } => *press != 0 || *drag != 0,
+                Node::TextGrid { press, .. } => *press != 0,
                 _ => false,
             };
             if is_primary
@@ -3013,6 +3385,7 @@ impl Host {
         let Some((id, next)) = self.scroll_step(delta_y, false) else {
             return false;
         };
+        self.invalidate();
         match next {
             WheelOffset::Legacy(next) => {
                 self.motion.release(id, Channel::Scroll);
@@ -3031,6 +3404,7 @@ impl Host {
         let Some((id, next)) = self.scroll_step(delta_y, true) else {
             return false;
         };
+        self.invalidate();
         let now = self.now();
         self.hover_frozen_until = now + SCROLL_HOVER_IDLE_MS;
         let next = match next {
@@ -3143,7 +3517,7 @@ impl Host {
     }
 
     fn pressable(&self, id: u16) -> bool {
-        matches!(self.tree.nodes.get(&id), Some(Node::Box { press, disabled: false, .. }) if *press != 0)
+        matches!(self.tree.nodes.get(&id), Some(Node::Box { press, disabled: false, .. } | Node::TextGrid { press, .. }) if *press != 0)
     }
 
     fn draggable(&self, id: u16) -> bool {
@@ -3258,7 +3632,7 @@ impl Host {
         }
         match node {
             Node::Input { .. } => Some(Cursor::Text),
-            Node::Box { press, .. } if *press != 0 => Some(Cursor::Pointer),
+            Node::Box { press, .. } | Node::TextGrid { press, .. } if *press != 0 => Some(Cursor::Pointer),
             _ => None,
         }
     }
@@ -3336,6 +3710,7 @@ impl Host {
             let offset = share * s.max;
             self.motion.release(id, Channel::Scroll);
             self.scroll.insert(id, offset);
+            self.invalidate();
         }
         if let (Some(id), Some(p)) = (self.focused, point)
             && self.pressed.is_none()
@@ -3354,6 +3729,7 @@ impl Host {
     /// Primary button pressed. `select` comes from the click count (word, all) and modifiers.
     pub fn pointer_down(&mut self, select: PointSelection) {
         let Some(point) = self.pointer else { return };
+        self.invalidate();
         self.finish_node_drag(false);
         self.dismiss_outside(point);
         self.pressed_groups = self.hovered_groups.clone();
@@ -3402,6 +3778,7 @@ impl Host {
 
     /// Primary button released: a press that ends on the same node is a click.
     pub fn pointer_up(&mut self) {
+        self.invalidate();
         self.editor_dragging = false;
         self.drag = None;
         self.pressed_groups.clear();
@@ -3410,7 +3787,7 @@ impl Host {
         if let Some(id) = pressed
             && !moved
             && self.pointer.and_then(|p| self.primary_target(p)) == Some(id)
-            && let Some(Node::Box { press, .. }) = self.tree.nodes.get(&id)
+            && let Some(Node::Box { press, .. } | Node::TextGrid { press, .. }) = self.tree.nodes.get(&id)
         {
             let callback = *press;
             self.send(Event {
@@ -3425,6 +3802,7 @@ impl Host {
 
     /// Cancels any active pointer press or drag (e.g. when the window loses focus).
     pub fn pointer_cancel(&mut self) {
+        self.invalidate();
         self.editor_dragging = false;
         self.drag = None;
         self.pressed = None;
@@ -3470,6 +3848,7 @@ impl Host {
 
     /// Escape was pressed: dismisses the development error overlay if shown, otherwise asks every box with a `dismiss` callback to close.
     pub fn escape(&mut self) {
+        self.invalidate();
         if self.dev_error.take().is_some() {
             return;
         }
@@ -3571,7 +3950,7 @@ impl Host {
         }
         match node {
             Node::Input { .. } | Node::Button { .. } => true,
-            Node::Box { press, .. } => *press != 0,
+            Node::Box { press, .. } | Node::TextGrid { press, .. } => *press != 0,
             _ => false,
         }
     }
@@ -3590,6 +3969,7 @@ impl Host {
                 active: None,
             }]);
         }
+        self.invalidate();
         self.focused = id;
         self.sequential_focus_start = id;
         let next_is_input = matches!(
@@ -3835,6 +4215,9 @@ impl Host {
             }
             anc = self.tree.parent(a);
         }
+        if changed {
+            self.invalidate();
+        }
         changed
     }
 
@@ -3884,6 +4267,7 @@ impl Host {
         if self.editor.composing() {
             self.ime_interrupt_pending = true;
         }
+        self.invalidate();
         self.editor.set_selection(sel);
         self.ime_revision += 1;
         self.ime_change_cause = ImeChangeCause::Other;
@@ -3911,6 +4295,7 @@ impl Host {
             if let Some(auto) = &mut vlist.auto {
                 auto.requested = Some(ListOffset::Pixels(next));
             }
+            self.invalidate();
             return true;
         }
         if !self
@@ -3934,6 +4319,7 @@ impl Host {
         if (next - current).abs() < 0.5 {
             return false;
         }
+        self.invalidate();
         self.motion.release(id, Channel::Scroll);
         self.scroll.insert(id, next);
         true
@@ -3953,6 +4339,7 @@ impl Host {
             if let Some(auto) = &mut vlist.auto {
                 auto.requested = Some(ListOffset::Pixels(next));
             }
+            self.invalidate();
             return true;
         }
         if !self
@@ -3968,6 +4355,7 @@ impl Host {
         let content = self.layout.content_height(id);
         let max = (content - view).max(0.);
         let next = offset.clamp(0., max);
+        self.invalidate();
         self.motion.release(id, Channel::Scroll);
         self.scroll.insert(id, next);
         true
@@ -4040,6 +4428,7 @@ impl Host {
         let Some(id) = self.focused_input() else {
             return output;
         };
+        self.invalidate();
         let composing = self.editor.composing()
             || events.iter().any(|e| match e {
                 EditorEvent::Commit(_) => true,
@@ -4202,6 +4591,7 @@ impl Host {
 
     /// Forget uploaded images (the backend lost its surface).
     pub fn reset_images(&mut self) {
+        self.invalidate();
         self.editor_key = None;
     }
 
@@ -4324,6 +4714,7 @@ impl Host {
     }
 
     fn fail_list(&mut self, error: String) {
+        self.invalidate();
         self.list_error = Some(error);
         self.backlog.clear();
         self.timers.clear();
@@ -4521,6 +4912,7 @@ impl Host {
                 virtual_lists: &self.virtual_lists,
                 bound_rows: &self.bound_rows,
                 images: &self.images,
+                grids: &self.grids,
                 cull_bounds: &self.cull_bounds,
                 cull_special: &self.cull_special,
                 hovered: self.hovered,
@@ -4927,6 +5319,9 @@ impl Host {
             let changed = hovered != self.hovered || groups != self.hovered_groups;
             self.hovered = hovered;
             self.hovered_groups = groups;
+            if changed {
+                self.invalidate();
+            }
             return changed;
         }
         let boxes: Vec<u16> = if self.pointer.is_none() {
@@ -4961,6 +5356,9 @@ impl Host {
         }
         for id in left {
             self.hover_event(id, "0");
+        }
+        if changed {
+            self.invalidate();
         }
         changed
     }
@@ -5368,6 +5766,11 @@ fn transition(paint: &Paint, property: Property) -> Option<&Transition> {
     paint.transitions.iter().find(|t| t.property == property)
 }
 
+/// The transition of `property`, except that under reduced motion a spring is not run: it snaps to its target.
+fn transition_for(paint: &Paint, property: Property, reduced: bool) -> Option<&Transition> {
+    transition(paint, property).filter(|t| !(reduced && t.spring.is_some()))
+}
+
 // The wheel's glide and the scrollbar's fade: 150 ms, ease-out.
 fn ease_out(property: Property) -> Transition {
     Transition {
@@ -5528,6 +5931,7 @@ struct Walker<'a> {
     virtual_lists: &'a HashMap<u16, (u64, VirtualList)>,
     bound_rows: &'a HashMap<u16, (u16, u64)>,
     images: &'a HashMap<String, ImageData>,
+    grids: &'a HashMap<String, Arc<GridSnapshot>>,
     cull_bounds: &'a [[f32; 4]],
     cull_special: &'a [bool],
     hovered: Option<u16>,
@@ -5866,7 +6270,7 @@ impl<'a> Walker<'a> {
                 if reduced && property == Property::BackdropBlur {
                     continue;
                 }
-                if let (Some(start), Some(t)) = (start, transition(paint, property)) {
+                if let (Some(start), Some(t)) = (start, transition_for(paint, property, reduced)) {
                     motion.start(
                         id,
                         property,
@@ -5898,7 +6302,9 @@ impl<'a> Walker<'a> {
                 .map(|(_, v)| *v)
         };
         let mut number = |property, value: f32, snap: bool| {
-            let tr = (!snap).then(|| transition(paint, property)).flatten();
+            let tr = (!snap)
+                .then(|| transition_for(paint, property, reduced))
+                .flatten();
             let shown = if tr.is_some()
                 || snap
                 || has_active
@@ -5934,7 +6340,7 @@ impl<'a> Walker<'a> {
         };
         let radius_base = paint.radius.corners();
         let radius = {
-            let tr = transition(paint, Property::Radius);
+            let tr = transition_for(paint, Property::Radius, reduced);
             let shown = if tr.is_some() || has_active {
                 motion
                     .show(id, Property::Radius, Value::Quad(radius_base), tr, now)
@@ -5948,7 +6354,7 @@ impl<'a> Walker<'a> {
         };
         // A color animates from transparent when it appears.
         let mut color = |property, value: Option<u32>| {
-            let tr = transition(paint, property);
+            let tr = transition_for(paint, property, reduced);
             if tr.is_none() && !has_active {
                 return match overridden(property) {
                     Some(v) => Some(v.rgba()),
@@ -6237,8 +6643,9 @@ impl<'a> Walker<'a> {
         // `prev` when `width`/`height` transitions start (or restart mid-flight), render the live
         // final layout into `next`, and blend `mix(prev, next, p)` into the animated `screen` rect.
         let has_size_transition = transition(paint, Property::Width)
-            .is_some_and(|t| t.duration > 0.)
-            || transition(paint, Property::Height).is_some_and(|t| t.duration > 0.);
+            .is_some_and(|t| t.duration > 0. || t.spring.is_some())
+            || transition(paint, Property::Height)
+                .is_some_and(|t| t.duration > 0. || t.spring.is_some());
         let wants_crossfade = paint.resize == Resize::Crossfade
             && !self.reduced_motion
             && !ctx.in_crossfade
@@ -6662,6 +7069,28 @@ impl<'a> Walker<'a> {
                     });
                 }
             }
+            Node::TextGrid {
+                source,
+                cell_width,
+                cell_height,
+                font,
+                ..
+            } if body_visible => {
+                if let Some(grid) = self.grids.get(source).filter(|_| !hidden) {
+                    self.items.push(Item::Grid {
+                        rect: body_screen,
+                        cell: [*cell_width, *cell_height],
+                        font: TextStyle::resolve(font),
+                        zoom: text_zoom,
+                        stretch: text_stretch,
+                        opacity: body_inner.opacity,
+                        brightness: body_inner.brightness,
+                        clip: body_clip,
+                        round_clip: body_round_clip,
+                        grid: Arc::clone(grid),
+                    });
+                }
+            }
             Node::Input {
                 text,
                 font,
@@ -6846,6 +7275,7 @@ impl<'a> Walker<'a> {
         }
         if body_visible {
             if matches!(node, Node::Box { press, contextmenu, drag, .. } if *press != 0 || *contextmenu != 0 || *drag != 0)
+                || matches!(node, Node::TextGrid { press, .. } if *press != 0)
             {
                 self.hits.push(Hit {
                     rect: body_on_screen,
@@ -7359,6 +7789,138 @@ mod tests {
         assert!(texts(&host).contains(&"v2:6".into()), "{:?}", texts(&host));
     }
 
+    // A `TextGrid` "g" in a 2x scaled scrolling box that clips it, and a `TextGrid` "plain" in the open.
+    fn grid_host() -> Host {
+        let app = r#"
+            function App() {
+                return h(Column, { style: { width: 200, height: 120 } },
+                    h(Column, { style: { width: 100, height: 50, scroll: true }, paint: { scaleX: 2, scaleY: 2 } },
+                        h(TextGrid, { source: "g", cellWidth: 10, cellHeight: 20, style: { width: 300, height: 150 } })),
+                    h(TextGrid, { source: "plain", cellWidth: 8, cellHeight: 16, style: { width: 80, height: 32 } }));
+            }
+            mount(App);
+        "#;
+        Host::new(
+            format!("{}\n{app}", crate::apps::SDK),
+            "{}".into(),
+            TextEngine::default(),
+        )
+    }
+
+    fn grid_row(text: &str) -> Vec<GridCell> {
+        text.chars()
+            .map(|c| GridCell {
+                text: c.to_string(),
+                fg: [255; 4],
+                bg: None,
+                flags: CellFlags::default(),
+                underline: None,
+            })
+            .collect()
+    }
+
+    // The grid items of the next frame.
+    fn grid_items(host: &mut Host) -> Vec<Item> {
+        host.frame(640., 560., 1., 4096)
+            .items
+            .into_iter()
+            .filter(|item| matches!(item, Item::Grid { .. }))
+            .collect()
+    }
+
+    // The snapshot the next frame draws for the grid whose cell is `cell` logical pixels wide.
+    fn grid_snapshot(host: &mut Host, cell: f32) -> Arc<GridSnapshot> {
+        grid_items(host)
+            .into_iter()
+            .find_map(|item| match item {
+                Item::Grid { cell: [w, _], grid, .. } if w == cell => Some(grid),
+                _ => None,
+            })
+            .expect("a grid item of that cell width")
+    }
+
+    #[test]
+    fn grid_items_follow_their_source_clip_and_zoom() {
+        let mut host = grid_host();
+        host.set_grid_size("g", 30, 7);
+        settle(&mut host);
+        // "plain" has no grid yet, so it draws nothing.
+        let items = grid_items(&mut host);
+        let [Item::Grid { rect, clip, zoom, cell, grid, .. }] = &items[..] else {
+            panic!("expected one grid item, got {}", items.len())
+        };
+        assert_eq!(*cell, [10., 20.]);
+        assert_eq!(*zoom, 2.);
+        assert_eq!((grid.cols, grid.rows), (30, 7));
+        // The grid is 300 × 150 logical pixels inside a 100 × 50 box scaled 2x around its center: the box is
+        // (-50, -25, 200, 100) in the window, and the window cuts it to (0, 0, 150, 75).
+        assert_eq!((rect[2], rect[3]), (600., 300.));
+        assert_eq!(*clip, [0., 0., 150., 75.]);
+
+        host.set_grid_size("plain", 10, 4);
+        settle(&mut host);
+        assert_eq!(grid_items(&mut host).len(), 2);
+    }
+
+    #[test]
+    fn grid_rows_replace_only_their_rows_and_bump_their_versions() {
+        let mut host = grid_host();
+        host.set_grid_size("plain", 3, 2);
+        host.set_grid_rows("plain", [(0, grid_row("abc")), (1, grid_row("def"))]);
+        settle(&mut host);
+        let before = grid_snapshot(&mut host, 8.);
+        // Nothing changed: the next frame shares the snapshot.
+        assert!(Arc::ptr_eq(&before, &grid_snapshot(&mut host, 8.)));
+
+        host.set_grid_rows("plain", [(1, grid_row("xyz"))]);
+        let after = grid_snapshot(&mut host, 8.);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(&before.rows_data[0], &after.rows_data[0]));
+        assert_eq!(before.rows_data[0].version, after.rows_data[0].version);
+        assert!(after.rows_data[1].version > before.rows_data[1].version);
+        assert_eq!(after.rows_data[1].cells[0].text, "x");
+    }
+
+    #[test]
+    fn grid_size_drops_and_adds_rows_and_out_of_range_rows_are_ignored() {
+        let mut host = grid_host();
+        host.set_grid_size("plain", 3, 2);
+        host.set_grid_rows("plain", [(5, grid_row("x")), (1, grid_row("y"))]);
+        let grid = &host.grids["plain"];
+        assert_eq!(grid.rows_data.len(), 2, "row 5 is past the grid");
+        assert!(grid.rows_data[0].cells.is_empty());
+        assert_eq!(grid.rows_data[1].cells.len(), 1);
+        let first = Arc::clone(&grid.rows_data[0]);
+
+        host.set_grid_size("plain", 3, 1);
+        assert_eq!(host.grids["plain"].rows_data.len(), 1, "shrinking drops rows");
+        host.set_grid_size("plain", 3, 3);
+        let grid = &host.grids["plain"];
+        assert_eq!((grid.cols, grid.rows, grid.rows_data.len()), (3, 3, 3));
+        assert!(Arc::ptr_eq(&first, &grid.rows_data[0]), "kept rows are not replaced");
+        assert!(grid.rows_data[2].cells.is_empty(), "grown rows are empty");
+
+        // A source that was never sized has no rows to replace.
+        host.set_grid_rows("unknown", [(0, grid_row("z"))]);
+        assert!(!host.grids.contains_key("unknown"));
+    }
+
+    #[test]
+    fn grid_changes_are_reported_by_poll() {
+        let mut host = grid_host();
+        settle(&mut host);
+        host.set_grid_size("plain", 3, 1);
+        assert!(host.poll(), "a size change is a scene change");
+        assert!(!host.poll());
+        host.set_grid_rows("plain", [(0, grid_row("abc"))]);
+        assert!(host.poll(), "replaced rows are a scene change");
+        assert!(!host.poll());
+        host.set_grid_rows("plain", [(9, grid_row("out"))]);
+        assert!(!host.poll(), "rows out of range change nothing");
+        host.remove_grid("plain");
+        assert!(host.poll());
+    }
+
     // The image items of the next frame.
     fn images(host: &mut Host) -> Vec<Item> {
         host.frame(640., 560., 1., 4096)
@@ -7403,6 +7965,111 @@ mod tests {
         assert!(image.generation > generation);
         host.remove_image("a");
         assert!(images(&mut host).is_empty());
+    }
+
+    // The dynamic image the next frame draws, as a backend sees it.
+    fn dynamic_frame(host: &mut Host) -> ImageData {
+        let items = images(host);
+        let [Item::Image { image, .. }] = &items[..] else {
+            panic!("expected one image item")
+        };
+        image.clone()
+    }
+
+    #[test]
+    fn dynamic_updates_number_their_regions_and_keep_the_texture() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Bgra8);
+        let created = dynamic_frame(&mut host);
+        assert_eq!((created.seq, created.base_seq), (0, 0));
+        assert!(created.regions.is_empty());
+
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[1, 2, 3, 4]).unwrap();
+        host.update_dynamic_image("a", [1, 1, 1, 1], &[5, 6, 7, 8]).unwrap();
+        let image = dynamic_frame(&mut host);
+        assert_eq!(image.generation, created.generation, "the texture is the same");
+        assert_eq!(image.seq, 2);
+        assert_eq!(
+            image.regions.as_ref(),
+            [
+                ImageRegion { seq: 1, rect: [0, 0, 1, 1] },
+                ImageRegion { seq: 2, rect: [1, 1, 1, 1] },
+            ]
+        );
+        assert_eq!(image.region_pixels([1, 1, 1, 1]), vec![5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn frames_consume_no_dynamic_updates() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[1; 4]).unwrap();
+        let first = dynamic_frame(&mut host);
+        let second = dynamic_frame(&mut host);
+        assert_eq!((first.seq, second.seq), (1, 1));
+        assert_eq!(first.regions, second.regions);
+        assert_eq!(second.regions.len(), 1);
+    }
+
+    #[test]
+    fn a_bad_dynamic_update_errors_and_applies_nothing() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        assert!(host.update_dynamic_image("a", [1, 1, 2, 1], &[0; 8]).is_err());
+        assert!(host.update_dynamic_image("a", [0, 0, 1, 1], &[0; 3]).is_err());
+        assert!(host.update_dynamic_image("missing", [0, 0, 1, 1], &[0; 4]).is_err());
+        let image = dynamic_frame(&mut host);
+        assert_eq!((image.seq, image.regions.len()), (0, 0));
+        assert!(image.rgba.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn dynamic_updates_collapse_into_a_whole_image_past_its_area() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[9; 4]).unwrap();
+        host.update_dynamic_image("a", [0, 1, 2, 1], &[8; 8]).unwrap();
+        // Five pixels changed in a 2x2 image: no rectangles are kept, only the whole image from here on.
+        host.update_dynamic_image("a", [0, 0, 2, 1], &[7; 8]).unwrap();
+        let image = dynamic_frame(&mut host);
+        assert_eq!((image.seq, image.base_seq), (3, 3));
+        assert!(image.regions.is_empty());
+        assert_eq!(&image.rgba[..], [[7u8; 8].as_slice(), [8u8; 8].as_slice()].concat());
+    }
+
+    #[test]
+    fn the_oldest_updates_are_pruned_and_their_base_moves() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [4, 4], PixelFormat::Rgba8);
+        for i in 0..10u32 {
+            host.update_dynamic_image("a", [i % 4, i / 4, 1, 1], &[i as u8, 0, 0, 255])
+                .unwrap();
+        }
+        let image = dynamic_frame(&mut host);
+        assert_eq!((image.seq, image.base_seq), (10, 2));
+        let seqs: Vec<u64> = image.regions.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, (3..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn recreating_a_dynamic_image_starts_a_new_history() {
+        let mut host = Host::new(crate::apps::IMAGES.into(), "{}".into(), TextEngine::default());
+        settle(&mut host);
+        host.create_dynamic_image("a".into(), [2, 2], PixelFormat::Rgba8);
+        let old = dynamic_frame(&mut host);
+        host.update_dynamic_image("a", [0, 0, 1, 1], &[1; 4]).unwrap();
+        host.create_dynamic_image("a".into(), [4, 4], PixelFormat::Rgba8);
+        let new = dynamic_frame(&mut host);
+        assert_ne!(new.generation, old.generation);
+        assert_eq!((new.seq, new.base_seq, new.size), (0, 0, [4, 4]));
+        assert!(new.regions.is_empty());
+        assert!(host.update_dynamic_image("a", [0, 0, 2, 2], &[0; 16]).is_ok());
+        assert!(host.update_dynamic_image("a", [3, 3, 2, 2], &[0; 16]).is_err());
     }
 
     #[test]
@@ -11870,5 +12537,135 @@ mount(ResizeApp);
         assert_eq!(leaving[0].0, [0., 0., 100., 100.]);
         let (f, _) = host.render(400., 200., 1., 4096, start + 400.);
         assert!(backdrops(&f).is_empty());
+    }
+
+    // Waits until the app has answered every event sent so far; returns whether any answer changed the scene.
+    fn drain_replies(host: &mut Host) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut changed = false;
+        while host.pending > 0 {
+            assert!(Instant::now() < deadline, "the app did not answer");
+            changed |= host.poll();
+            std::thread::yield_now();
+        }
+        changed
+    }
+
+    // Moves the clock back without sleeping, so a timer due in 500 ms is already due.
+    fn advance_clock(host: &mut Host, by: Duration) {
+        host.clock = host.clock.checked_sub(by).expect("the clock can move back");
+    }
+
+    const TIMER_APP: &str = r#"
+        function jsnirMount() {
+            jsnir.batch(JSON.stringify({ ops: [
+                { op: 'create', id: 1, node: { kind: 'column' } },
+                { op: 'after', ms: 500, callback: 7 }
+            ] }));
+        }
+        function jsnirEvent(_, text) {
+            jsnir.batch(JSON.stringify({ ops: [
+                { op: 'create', id: 2, parent: 1, node: { kind: 'text', text: 'later' } }
+            ] }));
+        }
+    "#;
+
+    #[test]
+    fn a_timer_reports_its_deadline_and_stays_quiet_until_it_fires() {
+        let mut host = Host::new(TIMER_APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.poll();
+        let before = Instant::now();
+        let deadline = host.next_deadline().expect("the timer is pending");
+        let until = deadline.saturating_duration_since(before);
+        assert!(
+            until > Duration::from_millis(450) && until <= Duration::from_millis(500),
+            "the 500 ms timer is due in {until:?}"
+        );
+        assert!(!host.poll(), "nothing changed before the timer fires");
+        advance_clock(&mut host, Duration::from_millis(600));
+        let changed = host.poll() | drain_replies(&mut host);
+        assert!(changed, "the callback's batch changes the scene");
+        assert!(!host.poll(), "the change is reported once");
+        assert!(texts(&host).contains(&"later".into()));
+        assert_eq!(host.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_timer_whose_callback_changes_nothing_reports_no_change() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [
+                    { op: 'create', id: 1, node: { kind: 'column' } },
+                    { op: 'after', ms: 500, callback: 7 }
+                ] }));
+            }
+            function jsnirEvent(_, text) { jsnir.batch('{"ops":[]}'); }
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.poll();
+        advance_clock(&mut host, Duration::from_millis(600));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut changed = false;
+        while !host.timers.is_empty() || host.pending > 0 {
+            assert!(Instant::now() < deadline, "the timer did not fire");
+            changed |= host.poll();
+            std::thread::yield_now();
+        }
+        assert!(!changed, "an empty batch is not a scene change");
+        assert!(!host.poll());
+    }
+
+    #[test]
+    fn a_pointer_move_that_changes_hover_is_reported_by_the_next_poll() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [
+                    { op: 'create', id: 1, node: { kind: 'column' } },
+                    { op: 'create', id: 2, parent: 1, node: { kind: 'box', style: { width: 100, height: 100 }, press: 9 } }
+                ] }));
+            }
+            function jsnirEvent(_, text) {}
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.frame(200., 200., 1., 4096);
+        host.poll();
+        assert!(!host.poll());
+        host.pointer_move(Some([50., 50.]));
+        assert_eq!(host.hovered, Some(2));
+        assert!(host.poll(), "the hover change is a scene change");
+        assert!(!host.poll());
+        host.pointer_move(Some([60., 60.]));
+        assert!(!host.poll(), "moving inside the same box changes nothing");
+    }
+
+    #[test]
+    fn nothing_pending_means_no_deadline() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [{ op: 'create', id: 1, node: { kind: 'column' } }] }));
+            }
+            function jsnirEvent(_, text) {}
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+        host.poll();
+        assert_eq!(host.next_deadline(), None);
+        assert!(!host.busy());
+    }
+
+    #[test]
+    fn a_reply_calls_the_waker_so_a_sleeping_loop_wakes_up() {
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        let mut host = Host::new(TIMER_APP.into(), "{}".into(), TextEngine::default());
+        host.set_waker(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        host.push(r#"{"ops":[]}"#.into());
+        drain_replies(&mut host);
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     }
 }

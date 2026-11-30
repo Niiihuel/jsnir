@@ -51,7 +51,8 @@ interface Anchor { node?: number; side?: Side; align?: AnchorAlign; gap?: number
 interface Style { width?: number | undefined; height?: number | undefined; grow?: number; shrink?: number | undefined; basis?: number | undefined; padding?: number | [number, number, number, number]; margin?: number | [number, number, number, number]; gap?: number; direction?: Axis; align?: Align | undefined; justify?: Justify; position?: Position; left?: number | undefined; top?: number | undefined; clip?: boolean; scroll?: boolean; scrollAnchor?: ScrollAnchor; group?: boolean; follow?: number | undefined; layer?: number | undefined; anchor?: Anchor | undefined; minWidth?: number | undefined; minHeight?: number | undefined; maxWidth?: number | undefined; maxHeight?: number | undefined }
 type Property = "opacity" | "x" | "y" | "scale" | "brightness" | "background" | "edge" | "color" | "draw" | "left" | "width" | "height" | "radius" | "scaleX" | "scaleY" | "backdropBlur";
 type Easing = "linear" | "ease" | "easeOut" | "easeInOut" | "spring" | "bezier";
-interface Transition { property?: Property; duration?: number; delay?: number; easing?: Easing; bezier?: [number, number, number, number] | undefined; hold?: number }
+interface Spring { stiffness?: number; damping?: number; mass?: number; velocity?: number; restDelta?: number }
+interface Transition { property?: Property; duration?: number; delay?: number; easing?: Easing; bezier?: [number, number, number, number] | undefined; hold?: number; spring?: Spring | undefined }
 interface Keyframe { offset?: number; value?: number | undefined; color?: number | undefined }
 interface Animation { property?: Property; keyframes?: Keyframe[]; duration?: number; delay?: number; easing?: Easing; bezier?: [number, number, number, number] | undefined; iterations?: number | undefined; alternate?: boolean }
 interface Shadow { y?: number; blur?: number; spread?: number; color?: number }
@@ -79,7 +80,8 @@ type Node =
     | { kind: "input"; text?: string; selection?: [number, number]; submit?: number; change?: number; placeholder?: string; placeholderColor?: number | undefined; multiline?: boolean; submitOnEnter?: boolean; retainOnSubmit?: boolean; purpose?: InputPurpose; style?: Style; font?: Font; paint?: Paint }
     | { kind: "box"; style?: Style; paint?: Paint; press?: number; disabled?: boolean; hover?: number; contextmenu?: number; dismiss?: number; scroll?: number; drag?: number }
     | { kind: "icon"; icon: IconName; size: number; stroke: number; style?: Style; paint?: Paint }
-    | { kind: "image"; source: string; style?: Style; paint?: Paint };
+    | { kind: "image"; source: string; style?: Style; paint?: Paint }
+    | { kind: "textgrid"; source: string; cellWidth: number; cellHeight: number; font?: Font; style?: Style; paint?: Paint; press?: number };
 type Operation =
     | { op: "create"; id: number; parent?: number | undefined; before?: number | undefined; node: Node }
     | { op: "move"; id: number; before: number | undefined }

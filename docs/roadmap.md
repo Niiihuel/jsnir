@@ -34,6 +34,7 @@ See **[docs/benchmarks.md](benchmarks.md)** for verified release measurements an
   - Generalized `Tab` / `Shift+Tab` keyboard focus traversal across focusable controls (`Input`, `Button`, pressable `Box`, `a11y.focusable`) with ARIA `modal` focus trapping, `Enter`/`Space` activation, and automatic scroll-into-view.
 - **Virtual lists, rich text, overlays, animations & event coalescing**
   - Rust-owned virtual list indexing with keyed demand bridged to JS/SDK, rich `spans`, anchored `Popover` placement callbacks, `For`/`Dynamic` cleanup hooks, keyframe animations with reduced motion, multi-line wrapped `TextInput`, animatable per-corner `Property::Radius`, `paint.exiting` frozen-snapshot exit transitions, and `Host::push_keyed` / `Pusher::push_keyed` event coalescing.
+  - `TextGrid` cells fed from Rust by `source` (`Pusher::grid_rows`): rows lower to background runs and glyphs cached in the persistent atlas, one draw call for a 200×60 grid.
 
 ---
 

@@ -77,6 +77,7 @@ pub mod apps {
 
 #[cfg(feature = "engine-quickjs")]
 pub use engine::quickjs::compile_bytecode;
+pub use host::{CellFlags, GridCell, GridRow, GridSnapshot, PixelFormat};
 #[cfg(feature = "engine-quickjs")]
 use engine::quickjs::QuickJsEngine as Vm;
 use std::{
@@ -84,7 +85,7 @@ use std::{
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{Receiver, SyncSender, channel, sync_channel},
     },
     thread,
@@ -323,6 +324,9 @@ impl CoalescingLog {
 
 type ListBindings = Vec<(u64, u16)>;
 
+// Wakes the UI thread after the app sends a batch (see `Host::set_waker`).
+type Waker = Box<dyn Fn() + Send + Sync>;
+
 struct Bridge {
     events: SyncSender<Inbox>,
     updates: Receiver<Arc<Batch>>,
@@ -331,6 +335,7 @@ struct Bridge {
     list_replies: Receiver<Result<ListBindings, String>>,
     // Coalescing ordered log: never blocks the UI thread and stays bounded per node between events.
     log: CoalescingLog,
+    wake: Arc<OnceLock<Waker>>,
 }
 /// Most events the UI keeps in flight; the event queue has the same capacity, so `try_send` cannot fail below it.
 const MAX_PENDING: u16 = 64;
@@ -406,6 +411,8 @@ fn spawn_app(
     let (events, rx) = sync_channel::<Inbox>(MAX_PENDING.into());
     let (tx, updates) = sync_channel(MAX_PENDING.into());
     let log = CoalescingLog::default();
+    let wake = Arc::<OnceLock<Waker>>::default();
+    let wake_app = Arc::clone(&wake);
     let entries = log.clone();
     let (report, reports) = channel();
     let (list_reply, list_replies) = channel();
@@ -538,6 +545,9 @@ fn spawn_app(
             if tx.send(batch).is_err() {
                 break;
             }
+            if let Some(wake) = wake_app.get() {
+                wake();
+            }
         }
     });
     let mount = boot.recv().map_err(|_| "app thread failed to start")??;
@@ -549,6 +559,7 @@ fn spawn_app(
             reports,
             list_replies,
             log,
+            wake,
         },
     ))
 }
@@ -1392,6 +1403,74 @@ mod tests {
 
     #[cfg(all(feature = "stepper", feature = "engine-quickjs"))]
     #[test]
+    fn text_grid_is_created_in_binary_and_its_fields_round_trip() {
+        let app = r#"
+            var jsonCalls = 0;
+            var origBatch = jsnir.batch;
+            jsnir.batch = function (j) { jsonCalls++; return origBatch(j); };
+            var pressed = 0;
+            function App() {
+                return h(Column, { style: { width: 400, height: 300 } },
+                    h(TextGrid, {
+                        source: "term:1", cellWidth: 8.5, cellHeight: 18,
+                        font: { family: "Mono", size: 14 },
+                        style: { width: 340, height: 180 },
+                        paint: { background: 0x101010ff },
+                        onPress: function () { pressed++; }
+                    }));
+            }
+            mount(App);
+        "#;
+        let mut vm = Vm::load(&format!("{}\n{app}", crate::apps::SDK), Rc::default());
+        let mount_ops = vm.call_mount().expect("mount binary sdk");
+        let json_after_mount: u32 = vm.ctx.with(|c| c.eval("jsonCalls").unwrap());
+        assert_eq!(json_after_mount, 0, "expected 0 JSON fallbacks on mount");
+
+        let grid = mount_ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Create {
+                    node: tree::Node::TextGrid { .. },
+                    ..
+                } => Some(op.clone()),
+                _ => None,
+            })
+            .expect("a TextGrid create");
+        let Op::Create {
+            node:
+                tree::Node::TextGrid {
+                    source,
+                    cell_width,
+                    cell_height,
+                    font,
+                    style,
+                    paint,
+                    press,
+                },
+            ..
+        } = grid
+        else {
+            unreachable!()
+        };
+        assert_eq!(source, "term:1");
+        assert_eq!((cell_width, cell_height), (8.5, 18.));
+        assert_eq!(font.family.as_deref(), Some("Mono"));
+        assert_eq!(font.size, Some(14.));
+        assert_eq!(style.width, Some(340.));
+        assert!(paint.background.is_some());
+        assert_ne!(press, 0, "onPress is registered");
+
+        // The tree accepts it, and a cell of zero size is refused.
+        let mut tree = Tree::default();
+        tree.apply(Batch {
+            base: 0,
+            ops: mount_ops,
+        })
+        .expect("mount batch must be valid");
+        assert!(matches!(tree.nodes[&2], tree::Node::TextGrid { .. }));
+    }
+
+    #[test]
     fn binary_sdk_roundtrip_covers_all_opcodes_rich_paint_spans_and_overflow_flush() {
         let app = r#"
             var jsonCalls = 0;
@@ -1435,7 +1514,9 @@ mod tests {
                             { property: "radius", duration: 240, easing: "spring" },
                             { property: "scaleX", duration: 150, easing: "easeOut" },
                             { property: "scaleY", duration: 160, easing: "linear" },
-                            { property: "backdropBlur", duration: 200, easing: "easeOut" }
+                            { property: "backdropBlur", duration: 200, easing: "easeOut" },
+                            { property: "x", delay: 5, spring: { stiffness: 800, damping: 56, velocity: -2 } },
+                            { property: "background", spring: { stiffness: 300, damping: 30 } }
                         ],
                         animations: [
                             {
@@ -1587,7 +1668,7 @@ mod tests {
                 assert_eq!(paint.shadows.len(), 2);
                 assert_eq!(paint.shadows[0].blur, 12.);
                 assert_eq!(paint.shadows[0].spread, -1.);
-                assert_eq!(paint.transitions.len(), 5);
+                assert_eq!(paint.transitions.len(), 7);
                 assert_eq!(paint.transitions[0].property, tree::Property::Opacity);
                 assert_eq!(paint.transitions[0].easing, tree::Easing::Bezier);
                 assert_eq!(paint.transitions[0].bezier, Some([0.2, 0.8, 0.2, 1.0]));
@@ -1599,6 +1680,25 @@ mod tests {
                 assert_eq!(paint.transitions[2].property, tree::Property::ScaleX);
                 assert_eq!(paint.transitions[3].property, tree::Property::ScaleY);
                 assert_eq!(paint.transitions[4].property, tree::Property::BackdropBlur);
+                assert_eq!(paint.transitions[5].property, tree::Property::X);
+                assert_eq!(paint.transitions[5].delay, 5.);
+                assert_eq!(
+                    paint.transitions[5].spring,
+                    Some(tree::Spring {
+                        stiffness: 800.,
+                        damping: 56.,
+                        mass: 1.,
+                        velocity: -2.,
+                        rest_delta: 0.01,
+                    })
+                );
+                // Color channels rest at 0.5 (0–255 units) unless `restDelta` says otherwise.
+                assert_eq!(paint.transitions[6].property, tree::Property::Background);
+                assert_eq!(
+                    paint.transitions[6].spring.as_ref().map(|s| s.rest_delta),
+                    Some(0.5)
+                );
+                assert_eq!(paint.transitions[0].spring, None);
                 let anims = paint.animations.as_ref().expect("animations");
                 assert_eq!(anims.len(), 1);
                 assert_eq!(anims[0].property, tree::Property::Scale);

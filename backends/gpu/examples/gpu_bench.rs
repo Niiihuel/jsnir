@@ -2,7 +2,10 @@
 //! Run with:
 //!   cargo run --offline --manifest-path backends/gpu/Cargo.toml --release --example gpu_bench
 
-use jsnir::{host::Host, text::TextEngine};
+use jsnir::{
+    host::{CellFlags, GridCell, Host},
+    text::TextEngine,
+};
 use jsnir_gpu::{renderer::Renderer, view::View};
 use std::time::{Duration, Instant};
 
@@ -44,6 +47,64 @@ fn print_stats(label: &str, mut samples: Vec<Duration>, extra: &str) {
         "  {label:<44} | p50 {:8.2} µs | p95 {:8.2} µs | p99 {:8.2} µs | {extra}",
         p50, p95, p99
     );
+}
+
+// A `TextGrid` of 200 x 60 cells at 9 x 16 logical pixels, filled from Rust.
+fn grid_script() -> String {
+    format!(
+        "{}\n{}",
+        jsnir::apps::SDK,
+        r#"
+        function App() {
+            return h(TextGrid, { source: "term", cellWidth: 9, cellHeight: 16,
+                font: { family: "Inter", size: 13 }, style: { width: 1800, height: 960 } });
+        }
+        mount(App);
+        "#
+    )
+}
+
+fn next_random(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+// One terminal-like row: background runs of 1 to 12 cells, glyphs with mixed bold, italic and underline.
+fn grid_row(seed: &mut u64, cols: usize) -> Vec<GridCell> {
+    const GLYPHS: &[u8] =
+        b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@*+-=/.,: ";
+    let (mut bg, mut run) = (None, 0);
+    (0..cols)
+        .map(|_| {
+            if run == 0 {
+                run = 1 + next_random(seed) % 12;
+                bg = next_random(seed)
+                    .is_multiple_of(3)
+                    .then(|| [(next_random(seed) % 256) as u8, 40, 90, 255]);
+            }
+            run -= 1;
+            let r = next_random(seed);
+            let mut flags = 0;
+            for (bit, modulus) in [
+                (CellFlags::BOLD, 8),
+                (CellFlags::ITALIC, 11),
+                (CellFlags::UNDERLINE, 16),
+            ] {
+                if r.is_multiple_of(modulus) {
+                    flags |= bit.0;
+                }
+            }
+            GridCell {
+                text: (GLYPHS[(r % GLYPHS.len() as u64) as usize] as char).to_string(),
+                fg: [200, 210, 220, 255],
+                bg,
+                flags: CellFlags(flags),
+                underline: None,
+            }
+        })
+        .collect()
 }
 
 fn create_target(device: &wgpu::Device, size: [u32; 2], format: wgpu::TextureFormat) -> wgpu::Texture {
@@ -195,6 +256,34 @@ fn layered_cards_script(count: usize) -> String {
             ops.push({{ op: 'create', id: modalTxt, parent: layerId, node: {{ kind: 'text', text: 'Translucent Overlay Layer', font: {{ size: 16, weight: 600 }}, paint: {{ color: 0xffffffff }} }} }});
             jsnir.batch(JSON.stringify({{ ops: ops }}));
         }}
+        "#
+    )
+}
+
+// A modal of 40 rows of 5 texts (200 texts) that enters at scale 1.22 and shrinks linearly to 1 over 1 s.
+fn animated_zoom_script() -> String {
+    format!(
+        "{}\n{}",
+        jsnir::apps::SDK,
+        r#"
+        function App() {
+            var rows = [];
+            for (var r = 0; r < 40; r++) {
+                var texts = [];
+                for (var c = 0; c < 5; c++) {
+                    texts.push(h(Text, { children: "Row " + r + " item " + c, font: { size: 13 }, paint: { color: 0xe2e8f0ff } }));
+                }
+                rows.push(h(Row, { style: { height: 18, gap: 12 } }, texts));
+            }
+            return h(Column, { style: { width: 900, height: 720, padding: 12, gap: 2 },
+                paint: {
+                    background: 0x1e293bff,
+                    radius: 12,
+                    starting: { scale: 1.22 },
+                    transitions: [{ property: "scale", duration: 1000, easing: "linear" }],
+                } }, rows);
+        }
+        mount(App);
         "#
     )
 }
@@ -449,5 +538,125 @@ fn main() {
         print_stats("WARM view.draws()", view_times, &info);
         print_stats("WARM renderer.draw() (CPU encode+submit)", submit_times, &info);
         print_stats("WARM renderer.draw() + GPU wait", gpu_times, &info);
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. TextGrid 200 x 60 of mixed glyphs and background runs (1920x1080, 12,000 cells)
+    // -------------------------------------------------------------------------
+    {
+        renderer.clear_atlas();
+        let grid_size = [1920u32, 1080u32];
+        let grid_target = create_target(&renderer.device, grid_size, format);
+        let mut host = host_with_font(grid_script());
+        let mut view = View::default();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        host.set_grid_size("term", 200, 60);
+        let rows: Vec<_> = (0..60u16).map(|r| (r, grid_row(&mut seed, 200))).collect();
+        host.set_grid_rows("term", rows);
+        settle(&mut host, 1920., 1080., scale, max_side);
+
+        // Cold frame (rasterize every distinct glyph, lower every row)
+        let scene = host.frame(1920., 1080., scale, max_side);
+        let t0 = Instant::now();
+        let draws = view.draws(&mut host, &mut renderer, scene.items, scale);
+        let t1 = Instant::now();
+        renderer.draw(&grid_target, grid_size, scale, &draws);
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        let cold_draws = draws.len();
+
+        // Warm frames: nothing changed, every row is re-emitted from its cache.
+        let mut warm_view = Vec::with_capacity(40);
+        let mut warm_gpu = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let scene = host.frame(1920., 1080., scale, max_side);
+            let t0 = Instant::now();
+            let draws = view.draws(&mut host, &mut renderer, scene.items, scale);
+            let t1 = Instant::now();
+            renderer.draw(&grid_target, grid_size, scale, &draws);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+            warm_view.push(t1 - t0);
+            warm_gpu.push(t1.elapsed());
+        }
+        let warm_stats = renderer.last_stats();
+
+        // Churn: one row is replaced per frame, as a terminal's output does.
+        let mut churn_view = Vec::with_capacity(40);
+        let mut churn_gpu = Vec::with_capacity(40);
+        for i in 0..40u16 {
+            host.set_grid_rows("term", [(i % 60, grid_row(&mut seed, 200))]);
+            let scene = host.frame(1920., 1080., scale, max_side);
+            let t0 = Instant::now();
+            let draws = view.draws(&mut host, &mut renderer, scene.items, scale);
+            let t1 = Instant::now();
+            renderer.draw(&grid_target, grid_size, scale, &draws);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+            churn_view.push(t1 - t0);
+            churn_gpu.push(t1.elapsed());
+        }
+        let churn_stats = renderer.last_stats();
+        let info = |stats: jsnir_gpu::renderer::RenderStats| {
+            format!(
+                "calls={} bg={} sc={}",
+                stats.draw_calls, stats.bind_group_switches, stats.scissor_switches
+            )
+        };
+        println!(
+            "\n=== 6. TextGrid 200x60 (12,000 cells, mixed glyphs and bg runs, 1920x1080) ==="
+        );
+        println!(
+            "  COLD frame: view.draws={:.2} ms, draws={cold_draws} ({})",
+            (t1 - t0).as_secs_f64() * 1e3,
+            info(renderer.last_stats())
+        );
+        print_stats(
+            "WARM view.draws() (row cache)",
+            warm_view,
+            &info(warm_stats),
+        );
+        print_stats(
+            "WARM renderer.draw() (encode+submit+GPU wait)",
+            warm_gpu,
+            &info(warm_stats),
+        );
+        print_stats(
+            "CHURN view.draws() (1 row replaced/frame)",
+            churn_view,
+            &info(churn_stats),
+        );
+        print_stats(
+            "CHURN renderer.draw() (encode+submit+GPU wait)",
+            churn_gpu,
+            &info(churn_stats),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Animated zoom: 200 texts in a modal scaling 1.22 -> 1 over 60 frames (~8 ms apart)
+    // -------------------------------------------------------------------------
+    {
+        renderer.clear_atlas();
+        let mut host = host_with_font(animated_zoom_script());
+        let mut view = View::default();
+        let mut view_times = Vec::with_capacity(60);
+        let mut gpu_times = Vec::with_capacity(60);
+        let mut draw_count = 0usize;
+        for _ in 0..60 {
+            let scene = host.frame(1280., 720., scale, max_side);
+            let t0 = Instant::now();
+            let draws = view.draws(&mut host, &mut renderer, scene.items, scale);
+            let t1 = Instant::now();
+            draw_count = draws.len();
+            renderer.draw(&target, size, scale, &draws);
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+            let t2 = Instant::now();
+            view_times.push(t1 - t0);
+            gpu_times.push(t2 - t1);
+            host.poll();
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let info = format!("items={draw_count}");
+        println!("\n=== 7. Animated zoom: 200 texts, scale 1.22 -> 1 over 60 frames ===");
+        print_stats("ANIMATED view.draws() (text cache)", view_times, &info);
+        print_stats("ANIMATED renderer.draw() + GPU wait", gpu_times, &info);
     }
 }

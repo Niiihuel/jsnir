@@ -136,6 +136,7 @@ fn infer_role(node: &Node, a11y: Option<&A11y>) -> Role {
         Node::Button { .. } => Role::Button,
         Node::Text { .. } | Node::Label { .. } => Role::Label,
         Node::Image { .. } | Node::Icon { .. } => Role::Image,
+        Node::TextGrid { .. } => Role::Terminal,
         Node::List { .. } => Role::List,
         Node::Box { press, style, .. } => {
             if *press != 0 {

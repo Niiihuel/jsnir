@@ -8,7 +8,7 @@ use crate::tree::{
     A11y, A11yLive, A11yRole, Align, Anchor, AnchorAlign, Animation, Axis, Cursor, Easing, Edges,
     Exiting, Font, Icon, InlineImage, InputPurpose, Justify, Keyframe, Node, Op, Paint,
     PlacementSubscription, Position, Property, Radius, Resize, ScrollAnchor, ScrollEdge, Scrollbar,
-    Shadow, Side, Span, Starting, Style, TextAlign, Transition, Tree, Variant,
+    Shadow, Side, Span, Spring, Starting, Style, TextAlign, Transition, Tree, Variant,
 };
 
 /// TypeScript type of a value that crosses the boundary.
@@ -271,6 +271,7 @@ pub(crate) const OP_CREATE_LIST: u32 = 21;
 pub(crate) const OP_SET_FIELD: u32 = 22;
 pub(crate) const OP_SET_SPANS: u32 = 23;
 pub(crate) const OP_VIRTUAL_LIST: u32 = 24;
+pub(crate) const OP_CREATE_TEXT_GRID: u32 = 25;
 
 #[inline]
 fn next_word(words: &[u32], i: &mut usize) -> Result<u32, String> {
@@ -444,11 +445,23 @@ fn decode_transitions(words: &[u32], i: &mut usize) -> Result<Vec<Transition>, S
         let property = decode_property(hdr & 0xf)?;
         let easing = decode_easing((hdr >> 4) & 0x7)?;
         let has_bezier = hdr & (1 << 7) != 0;
+        let has_spring = hdr & (1 << 8) != 0;
         let duration = next_f32(words, i)?;
         let delay = next_f32(words, i)?;
         let hold = next_f32(words, i)?;
         let bezier = if has_bezier {
             Some(next_f32x4(words, i)?)
+        } else {
+            None
+        };
+        let spring = if has_spring {
+            Some(Spring {
+                stiffness: next_f32(words, i)?,
+                damping: next_f32(words, i)?,
+                mass: next_f32(words, i)?,
+                velocity: next_f32(words, i)?,
+                rest_delta: next_f32(words, i)?,
+            })
         } else {
             None
         };
@@ -459,6 +472,7 @@ fn decode_transitions(words: &[u32], i: &mut usize) -> Result<Vec<Transition>, S
             easing,
             bezier,
             hold,
+            spring,
         });
     }
     Ok(transitions)
@@ -1278,6 +1292,46 @@ pub fn decode_commands(
                         source,
                         style,
                         paint,
+                    },
+                });
+            }
+            OP_CREATE_TEXT_GRID => {
+                let id = next_u16(words, &mut i)?;
+                let parent = next_opt_u16(words, &mut i)?;
+                let before = next_opt_u16(words, &mut i)?;
+                let source = take_str(words, &mut i, strings)?;
+                let cell_width = next_f32(words, &mut i)?;
+                let cell_height = next_f32(words, &mut i)?;
+                let press = next_u16(words, &mut i)?;
+                // Bit 0: font, bit 1: style, bit 2: paint.
+                let flags = next_word(words, &mut i)?;
+                let font = if flags & 1 != 0 {
+                    decode_font(words, &mut i, strings)?
+                } else {
+                    Font::default()
+                };
+                let style = if flags & 2 != 0 {
+                    decode_style(words, &mut i, strings)?
+                } else {
+                    Style::default()
+                };
+                let paint = if flags & 4 != 0 {
+                    std::sync::Arc::new(decode_paint(words, &mut i, strings)?)
+                } else {
+                    std::sync::Arc::default()
+                };
+                out.push(Op::Create {
+                    id,
+                    parent,
+                    before,
+                    node: Node::TextGrid {
+                        source,
+                        cell_width,
+                        cell_height,
+                        font,
+                        style,
+                        paint,
+                        press,
                     },
                 });
             }
