@@ -507,6 +507,22 @@ impl Ts for Radius {
     }
 }
 contract_struct! {
+    /// Custom WGSL fragment shader registered with `Host::set_shader`, drawn inside the node's
+    /// rectangle and clipped to its `radius`, `mask`, `clip`, `round_clip`, and `opacity`.
+    pub struct ShaderPaint as "ShaderPaint" {
+        /// Registered shader name (`Host::set_shader`). Draws nothing while unregistered.
+        name: String,
+        /// Up to 8 numeric uniforms (`u.params0` = `[0..3]`, `u.params1` = `[4..7]`).
+        params: Vec<f32>,
+        /// Up to 4 `0xRRGGBBAA` colors (`u.color0` .. `u.color3`, straight RGBA in `[0, 1]`).
+        colors: Vec<u32>,
+        /// Optional image set with `Host::set_image` or `create_dynamic_image`, bound as `shader_tex`.
+        texture: Option<String>,
+        /// Keeps advancing `u.time` and requesting frames while visible (paused under `reducedMotion`).
+        animated: bool,
+    }
+}
+contract_struct! {
     /// How a node looks. Colors are `0xRRGGBBAA`. Changes animate with the matching `transitions`.
     pub struct Paint as "Paint" {
         background: Option<u32>,
@@ -566,6 +582,8 @@ contract_struct! {
         cursor: Option<Cursor>,
         /// Accessibility metadata (AccessKit / ARIA) and keyboard focus participation.
         a11y: Option<Box<A11y>>,
+        /// Custom WGSL fragment shader rendered inside the node's rectangle.
+        shader: Option<Box<ShaderPaint>>,
     }
 }
 impl Paint {
@@ -656,7 +674,8 @@ impl Paint {
                 [t.duration, t.delay, t.hold]
                     .into_iter()
                     .chain(t.bezier.into_iter().flatten())
-            }));
+            }))
+            .chain(self.shader.iter().flat_map(|s| s.params.iter().copied()));
         numbers.into_iter().all(finite)
             && variants
                 .flat_map(|v| [v.height, v.width])
@@ -666,6 +685,9 @@ impl Paint {
                 t.duration >= 0. && t.delay >= 0. && t.spring.as_ref().is_none_or(Spring::valid)
             })
             && self.animations.iter().flatten().all(Animation::valid)
+            && self.shader.as_ref().is_none_or(|s| {
+                !s.name.is_empty() && s.params.len() <= 8 && s.colors.len() <= 4
+            })
     }
 }
 contract_struct! {
@@ -897,6 +919,7 @@ pub(crate) fn ts_decls() -> String {
         A11yLive::ts_decl(),
         A11y::ts_decl(),
         Scrollbar::ts_decl(),
+        ShaderPaint::ts_decl(),
         Paint::ts_decl(),
         Font::ts_decl(),
         InlineImage::ts_decl(),

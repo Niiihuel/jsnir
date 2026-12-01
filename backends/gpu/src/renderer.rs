@@ -12,6 +12,7 @@ use std::{
     ops::Range,
     path::Path,
     sync::{
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -39,6 +40,17 @@ const BLUR_PARAMS_SIZE: u64 = 48;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BlurParams([[f32; 4]; 16]);
+// Prelude prepended to every custom WGSL shader (`Host::set_shader`).
+const SHADER_PRELUDE: &str = include_str!("shader_prelude.wgsl");
+// Byte sizes of `ShaderUniforms` (9 x vec4f) and `_JsnirGeom` (7 x vec4f) in `shader_prelude.wgsl`.
+const SHADER_UNIFORMS_SIZE: u64 = 144;
+const SHADER_GEOM_SIZE: u64 = 112;
+const SHADER_GEOM_OFFSET: u64 = 256;
+// One custom shader draw's uniforms: `0..9` = `ShaderUniforms`, `16..23` = `_JsnirGeom` (both 256-byte aligned).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShaderParams([[f32; 4]; 32]);
+const MAX_CACHED_SHADERS: usize = 64;
 
 /// Per-frame GPU rendering telemetry recorded by [`Renderer::draw`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,12 +105,30 @@ enum Mode {
     },
 }
 
+/// One custom WGSL fragment shader draw (`Item::Shader`). Rectangles and radii are in logical pixels.
+#[derive(Clone)]
+pub struct ShaderDraw {
+    pub rect: Rect,
+    pub clip: Rect,
+    pub round_clip: Option<(Rect, Corners)>,
+    pub radius: Corners,
+    pub wgsl: Arc<str>,
+    pub generation: u64,
+    pub time: f32,
+    pub pointer: [f32; 4],
+    pub params: [f32; 8],
+    pub colors: [Color; 4],
+    pub texture: Option<Image>,
+    pub mask: Option<(Image, Rect)>,
+}
+
 /// A drawing command. Layers composite everything between `PushLayer` and `PopLayer` with an opacity.
 // Shapes are built once per frame and copied into the instances: boxing them would allocate for each one.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum Draw {
     Shape(Shape),
+    Shader(Box<ShaderDraw>),
     PushLayer {
         opacity: f32,
     },
@@ -524,6 +554,11 @@ fn blur_level([w, h]: [u32; 2], level: u32) -> [u32; 2] {
     [w.div_ceil(1 << level).max(1), h.div_ceil(1 << level).max(1)]
 }
 
+struct CachedShader {
+    pipeline: Option<wgpu::RenderPipeline>,
+    last_used: u64,
+}
+
 enum BatchCmd {
     Draw {
         instances: Range<u32>,
@@ -533,6 +568,15 @@ enum BatchCmd {
         image_draw: u32,
         mask_id: u64,
         // `u32::MAX` => `&self.white.bindings`; otherwise index into `draws` whose shape holds `mask`.
+        mask_draw: u32,
+    },
+    Shader {
+        generation: u64,
+        params: u32,
+        scissor: [u32; 4],
+        tex_id: u64,
+        tex_draw: u32,
+        mask_id: u64,
         mask_draw: u32,
     },
     Composite {
@@ -575,6 +619,12 @@ pub struct Renderer {
     blur_bindings: wgpu::BindGroup,
     blur_chains: HashMap<[u32; 2], BlurChain>,
     blur_params: Vec<BlurParams>,
+    shader_uniform_layout: wgpu::BindGroupLayout,
+    shader_pipeline_layout: wgpu::PipelineLayout,
+    shader_uniforms: wgpu::Buffer,
+    shader_bindings: wgpu::BindGroup,
+    shader_pipelines: HashMap<u64, CachedShader>,
+    shader_params: Vec<ShaderParams>,
     // Shared by the image (group 0) and the mask (group 1) of every quad.
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -747,6 +797,44 @@ impl Renderer {
             cache: None,
         });
         let (blur_uniforms, blur_bindings) = Self::blur_buffer(&device, &blur_layout, 16);
+        let shader_uniform_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("JSNIR custom shader params"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: wgpu::BufferSize::new(SHADER_UNIFORMS_SIZE),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: wgpu::BufferSize::new(SHADER_GEOM_SIZE),
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let shader_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("JSNIR custom shader"),
+                bind_group_layouts: &[
+                    Some(&layout),
+                    Some(&layout),
+                    Some(&shader_uniform_layout),
+                ],
+                immediate_size: 0,
+            });
+        let (shader_uniforms, shader_bindings) =
+            Self::shader_buffer(&device, &shader_uniform_layout, 8);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -775,6 +863,12 @@ impl Renderer {
             blur_bindings,
             blur_chains: HashMap::new(),
             blur_params: Vec::new(),
+            shader_uniform_layout,
+            shader_pipeline_layout,
+            shader_uniforms,
+            shader_bindings,
+            shader_pipelines: HashMap::new(),
+            shader_params: Vec::new(),
             layout,
             sampler,
             format,
@@ -843,6 +937,89 @@ impl Renderer {
             }],
         });
         (buffer, bindings)
+    }
+
+    // Uniforms for `count` custom shader draws, one 512-byte `ShaderParams` slot each.
+    fn shader_buffer(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        count: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Custom shader params"),
+            size: (size_of::<ShaderParams>() * count) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Custom shader params"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(SHADER_UNIFORMS_SIZE),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: SHADER_GEOM_OFFSET,
+                        size: wgpu::BufferSize::new(SHADER_GEOM_SIZE),
+                    }),
+                },
+            ],
+        });
+        (buffer, bindings)
+    }
+
+    // Compiles a user WGSL fragment shader against `SHADER_PRELUDE`. Returns `None` on WGSL or
+    // pipeline validation error without panicking so malformed shaders fail safely.
+    fn compile_shader(&self, wgsl: &str) -> Option<wgpu::RenderPipeline> {
+        let source = format!("{SHADER_PRELUDE}\n{wgsl}");
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("JSNIR custom shader"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("JSNIR custom shader"),
+                layout: Some(&self.shader_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("_jsnir_vertex"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("_jsnir_fragment"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            eprintln!("jsnir: custom shader compilation failed: {error}");
+            return None;
+        }
+        Some(pipeline)
     }
 
     fn buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
@@ -1168,6 +1345,7 @@ impl Renderer {
         self.batches.clear();
         self.opacities.clear();
         self.blur_params.clear();
+        self.shader_params.clear();
         let root_copies = Self::supports_backdrop(target);
 
         let mut target_stack = vec![TargetFrame {
@@ -1239,6 +1417,102 @@ impl Renderer {
                             });
                         }
                     }
+                }
+                Draw::Shader(sd) => {
+                    if sd.rect[2] <= 0. || sd.rect[3] <= 0. {
+                        continue;
+                    }
+                    let cur = *target_stack.last().unwrap();
+                    let Some(sc) = scissor(shift_clip(sd.clip, cur.origin), cur.size, scale) else {
+                        continue;
+                    };
+                    if let Some(cached) = self.shader_pipelines.get_mut(&sd.generation) {
+                        cached.last_used = frame_id;
+                    } else {
+                        let pipeline = self.compile_shader(&sd.wgsl);
+                        self.shader_pipelines.insert(
+                            sd.generation,
+                            CachedShader {
+                                pipeline,
+                                last_used: frame_id,
+                            },
+                        );
+                    }
+                    if self
+                        .shader_pipelines
+                        .get(&sd.generation)
+                        .is_none_or(|c| c.pipeline.is_none())
+                    {
+                        continue;
+                    }
+                    let [px, py] = cur.size.map(|side| side as f32 / scale);
+                    let inv_px = 2. / px;
+                    let inv_py = 2. / py;
+                    let [sx, sy, w, h] = sd.rect;
+                    let x = sx - cur.origin[0];
+                    let y = sy - cur.origin[1];
+                    let straight = |rgba: Color| rgba.map(|c| f32::from(c) * (1. / 255.));
+                    let (tex_id, tex_draw, tex_uv, tex_size) = match &sd.texture {
+                        Some(img) => (
+                            img.texture_id,
+                            draw_idx as u32,
+                            img.uv,
+                            [img.size[0] as f32, img.size[1] as f32],
+                        ),
+                        None => (WHITE_TEX_ID, u32::MAX, [0., 0., 1., 1.], [0., 0.]),
+                    };
+                    let (mask_id, mask_draw, mask_rect) = match &sd.mask {
+                        Some((img, [mx, my, mw, mh])) => (
+                            img.texture_id,
+                            draw_idx as u32,
+                            [(mx - sx) * scale, (my - sy) * scale, mw * scale, mh * scale],
+                        ),
+                        None => (WHITE_TEX_ID, u32::MAX, [0., 0., w * scale, h * scale]),
+                    };
+                    let mut slot = ShaderParams::zeroed();
+                    // `ShaderUniforms` at offset 0 (9 x vec4f).
+                    slot.0[0] = [w, h, scale, sd.time];
+                    slot.0[1] = sd.pointer;
+                    slot.0[2] = [sd.params[0], sd.params[1], sd.params[2], sd.params[3]];
+                    slot.0[3] = [sd.params[4], sd.params[5], sd.params[6], sd.params[7]];
+                    slot.0[4] = straight(sd.colors[0]);
+                    slot.0[5] = straight(sd.colors[1]);
+                    slot.0[6] = straight(sd.colors[2]);
+                    slot.0[7] = straight(sd.colors[3]);
+                    slot.0[8] = [tex_size[0], tex_size[1], 0., 0.];
+                    // `_JsnirGeom` at offset 256 (16 x vec4f, 7 x vec4f used).
+                    slot.0[16] = [
+                        x * inv_px - 1.,
+                        1. - y * inv_py,
+                        (x + w) * inv_px - 1.,
+                        1. - (y + h) * inv_py,
+                    ];
+                    slot.0[17] = tex_uv;
+                    slot.0[18] = [w * scale, h * scale, 0., 0.];
+                    slot.0[19] = sd.radius.map(|r| r * scale);
+                    slot.0[20] = sd.round_clip.map_or([0.; 4], |(r, _)| {
+                        [
+                            (r[0] - cur.origin[0]) * scale,
+                            (r[1] - cur.origin[1]) * scale,
+                            r[2] * scale,
+                            r[3] * scale,
+                        ]
+                    });
+                    slot.0[21] = sd
+                        .round_clip
+                        .map_or([0.; 4], |(_, radii)| radii.map(|r| r * scale));
+                    slot.0[22] = mask_rect;
+                    let params = self.shader_params.len() as u32;
+                    self.shader_params.push(slot);
+                    self.batches.push(BatchCmd::Shader {
+                        generation: sd.generation,
+                        params,
+                        scissor: sc,
+                        tex_id,
+                        tex_draw,
+                        mask_id,
+                        mask_draw,
+                    });
                 }
                 Draw::Backdrop {
                     rect,
@@ -1635,6 +1909,17 @@ impl Renderer {
             }
             self.queue.write_buffer(&self.blur_uniforms, 0, bytes);
         }
+        if !self.shader_params.is_empty() {
+            let bytes = bytemuck::cast_slice(&self.shader_params);
+            if bytes.len() as u64 > self.shader_uniforms.size() {
+                (self.shader_uniforms, self.shader_bindings) = Self::shader_buffer(
+                    &self.device,
+                    &self.shader_uniform_layout,
+                    self.shader_params.len().next_power_of_two(),
+                );
+            }
+            self.queue.write_buffer(&self.shader_uniforms, 0, bytes);
+        }
         let target_view = target.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.format),
             ..Default::default()
@@ -1687,13 +1972,19 @@ impl Renderer {
                 TargetRef::Root => unreachable!("cannot sample root target"),
             }
         };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ActivePipeline {
+            Quad,
+            Additive,
+            Custom(u64),
+        }
         let mut pass = begin(&mut encoder, &target_view, Some(wgpu::Color::BLACK));
         pass.set_pipeline(&self.pipeline);
         let stride = size_of::<Quad>() as u64;
         let mut cur_scissor: Option<[u32; 4]> = None;
         let mut cur_img: Option<u64> = None;
         let mut cur_mask: Option<u64> = None;
-        let mut cur_additive = false;
+        let mut cur_pipe = ActivePipeline::Quad;
         let mut stats = RenderStats {
             quads: self.quads.len(),
             ..Default::default()
@@ -1708,9 +1999,9 @@ impl Renderer {
                     mask_id,
                     mask_draw,
                 } => {
-                    if cur_additive {
+                    if cur_pipe != ActivePipeline::Quad {
                         pass.set_pipeline(&self.pipeline);
-                        cur_additive = false;
+                        cur_pipe = ActivePipeline::Quad;
                     }
                     let start = u64::from(instances.start) * stride;
                     let end = u64::from(instances.end) * stride;
@@ -1750,19 +2041,81 @@ impl Renderer {
                     pass.draw(0..4, 0..count);
                     stats.draw_calls += 1;
                 }
+                BatchCmd::Shader {
+                    generation,
+                    params,
+                    scissor: rect,
+                    tex_id,
+                    tex_draw,
+                    mask_id,
+                    mask_draw,
+                } => {
+                    let Some(pipe) = self
+                        .shader_pipelines
+                        .get(generation)
+                        .and_then(|c| c.pipeline.as_ref())
+                    else {
+                        continue;
+                    };
+                    if cur_pipe != ActivePipeline::Custom(*generation) {
+                        pass.set_pipeline(pipe);
+                        cur_pipe = ActivePipeline::Custom(*generation);
+                    }
+                    if cur_scissor != Some(*rect) {
+                        pass.set_scissor_rect(rect[0], rect[1], rect[2], rect[3]);
+                        cur_scissor = Some(*rect);
+                        stats.scissor_switches += 1;
+                    }
+                    if cur_img != Some(*tex_id) {
+                        let bg = if *tex_draw == u32::MAX {
+                            &self.white.bindings
+                        } else {
+                            let Draw::Shader(sd) = &draws[*tex_draw as usize] else {
+                                unreachable!()
+                            };
+                            &sd.texture.as_ref().unwrap().bindings
+                        };
+                        pass.set_bind_group(0, bg, &[]);
+                        cur_img = Some(*tex_id);
+                        stats.bind_group_switches += 1;
+                    }
+                    if cur_mask != Some(*mask_id) {
+                        let bg = if *mask_draw == u32::MAX {
+                            &self.white.bindings
+                        } else {
+                            let Draw::Shader(sd) = &draws[*mask_draw as usize] else {
+                                unreachable!()
+                            };
+                            &sd.mask.as_ref().unwrap().0.bindings
+                        };
+                        pass.set_bind_group(1, bg, &[]);
+                        cur_mask = Some(*mask_id);
+                        stats.bind_group_switches += 1;
+                    }
+                    let at = (*params as u64 * size_of::<ShaderParams>() as u64) as u32;
+                    pass.set_bind_group(2, &self.shader_bindings, &[at, at]);
+                    stats.bind_group_switches += 1;
+                    pass.draw(0..4, 0..1);
+                    stats.draw_calls += 1;
+                }
                 BatchCmd::Composite {
                     source,
                     instance,
                     scissor: rect,
                     additive,
                 } => {
-                    if cur_additive != *additive {
+                    let wanted = if *additive {
+                        ActivePipeline::Additive
+                    } else {
+                        ActivePipeline::Quad
+                    };
+                    if cur_pipe != wanted {
                         pass.set_pipeline(if *additive {
                             &self.additive_pipeline
                         } else {
                             &self.pipeline
                         });
-                        cur_additive = *additive;
+                        cur_pipe = wanted;
                     }
                     let src = layer_of(*source);
                     let offset = u64::from(*instance) * stride;
@@ -1849,7 +2202,7 @@ impl Renderer {
                     cur_scissor = Some(*rect);
                     cur_img = Some(levels[0].texture_id);
                     cur_mask = Some(WHITE_TEX_ID);
-                    cur_additive = true;
+                    cur_pipe = ActivePipeline::Additive;
                 }
                 BatchCmd::PushTarget { target } => {
                     drop(pass);
@@ -1858,7 +2211,7 @@ impl Renderer {
                     cur_scissor = None;
                     cur_img = None;
                     cur_mask = None;
-                    cur_additive = false;
+                    cur_pipe = ActivePipeline::Quad;
                 }
                 BatchCmd::PopTo {
                     target,
@@ -1873,7 +2226,11 @@ impl Renderer {
                         } else {
                             &self.pipeline
                         });
-                        cur_additive = additive;
+                        cur_pipe = if additive {
+                            ActivePipeline::Additive
+                        } else {
+                            ActivePipeline::Quad
+                        };
                         let src = layer_of(*source);
                         let offset = u64::from(instance) * stride;
                         pass.set_vertex_buffer(0, self.instances.slice(offset..offset + stride));
@@ -1892,7 +2249,7 @@ impl Renderer {
                         cur_scissor = None;
                         cur_img = None;
                         cur_mask = None;
-                        cur_additive = false;
+                        cur_pipe = ActivePipeline::Quad;
                     }
                 }
             }
@@ -1910,6 +2267,17 @@ impl Renderer {
         if !self.blur_chains.is_empty() {
             self.blur_chains
                 .retain(|_, chain| chain.last_used == frame_id);
+        }
+        if self.shader_pipelines.len() > MAX_CACHED_SHADERS {
+            let mut entries: Vec<(u64, u64)> = self
+                .shader_pipelines
+                .iter()
+                .map(|(&gen_id, c)| (gen_id, c.last_used))
+                .collect();
+            entries.sort_by_key(|&(_, used)| used);
+            for (gen_id, _) in entries.into_iter().take(self.shader_pipelines.len() - MAX_CACHED_SHADERS) {
+                self.shader_pipelines.remove(&gen_id);
+            }
         }
     }
 
@@ -2447,5 +2815,81 @@ mod tests {
         }
         assert_eq!(kawase(24.), (4, 1.));
         assert_eq!(kawase(1000.), (6, 4.));
+    }
+
+    #[test]
+    fn custom_shader_draws_uniforms_textures_rounded_corners_and_skips_invalid_wgsl() {
+        let mut renderer = renderer();
+        let screen = [0., 0., 60., 40.];
+        // 2x1 texture: left pixel green, right pixel blue.
+        let tex = renderer.rgba_image(&[0, 255, 0, 255, 0, 0, 255, 255], [2, 1]);
+        let wgsl: Arc<str> = Arc::from(
+            r#"
+            fn shader_main(in: ShaderInput) -> vec4f {
+                let sampled = sample_tex(vec2f(in.uv.x, 0.5));
+                let tint = select(u.color0, u.color1, in.uv.x > u.params0.x);
+                return vec4f(mix(tint.rgb, sampled.rgb, u.params0.y), 1.0);
+            }
+            "#,
+        );
+        let draw = Draw::Shader(Box::new(ShaderDraw {
+            rect: [10., 5., 40., 30.],
+            clip: screen,
+            round_clip: None,
+            radius: [8.; 4],
+            wgsl,
+            generation: 1,
+            time: 0.5,
+            pointer: [0.; 4],
+            params: [0.5, 0.0, 0., 0., 0., 0., 0., 0.],
+            colors: [[255, 0, 0, 255], [0, 0, 255, 255], [0; 4], [0; 4]],
+            texture: Some(tex.clone()),
+            mask: None,
+        }));
+        let frame = renderer.read([60, 40], 1., &[draw]).unwrap();
+        // Left half of the shader rect is color0 (red), right half is color1 (blue).
+        assert_eq!(pixel(&frame, 20, 20), [255, 0, 0, 255]);
+        assert_eq!(pixel(&frame, 40, 20), [0, 0, 255, 255]);
+        // Outside the rounded corner (10, 5) stays black.
+        assert_eq!(pixel(&frame, 10, 5), [0, 0, 0, 255]);
+
+        // With params0.y = 1.0, samples the bound texture (green on left, blue on right).
+        let draw_tex = Draw::Shader(Box::new(ShaderDraw {
+            rect: [10., 5., 40., 30.],
+            clip: screen,
+            round_clip: None,
+            radius: [0.; 4],
+            wgsl: Arc::from("unused while generation 1 is cached"),
+            generation: 1,
+            time: 0.5,
+            pointer: [0.; 4],
+            params: [0.5, 1.0, 0., 0., 0., 0., 0., 0.],
+            colors: [[255, 0, 0, 255], [0, 0, 255, 255], [0; 4], [0; 4]],
+            texture: Some(tex),
+            mask: None,
+        }));
+        let frame_tex = renderer.read([60, 40], 1., &[draw_tex]).unwrap();
+        assert_eq!(pixel(&frame_tex, 12, 20), [0, 255, 0, 255]);
+        assert_eq!(pixel(&frame_tex, 48, 20), [0, 0, 255, 255]);
+
+        // Invalid WGSL fails safely without panicking and leaves surrounding quads intact.
+        let bad = Draw::Shader(Box::new(ShaderDraw {
+            rect: [10., 5., 40., 30.],
+            clip: screen,
+            round_clip: None,
+            radius: [0.; 4],
+            wgsl: Arc::from("fn broken( -> ???"),
+            generation: 2,
+            time: 0.,
+            pointer: [0.; 4],
+            params: [0.; 8],
+            colors: [[0; 4]; 4],
+            texture: None,
+            mask: None,
+        }));
+        let frame_bad = renderer
+            .read([60, 40], 1., &[Draw::fill(screen, screen, RED), bad])
+            .unwrap();
+        assert_eq!(pixel(&frame_bad, 20, 20), RED);
     }
 }

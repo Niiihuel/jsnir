@@ -119,6 +119,25 @@ pub enum Item {
         round_clip: Option<(Rect, Corners)>,
         mask: Option<(ImageData, Rect)>,
     },
+    /// Rounded rectangle filled by a custom WGSL fragment shader registered with `Host::set_shader`.
+    Shader {
+        rect: Rect,
+        radius: Corners,
+        shader: ShaderData,
+        /// Elapsed seconds (`0.0` when not animated or under reduced motion; `keyframes_at / 1000.0` in captures).
+        time: f32,
+        /// Pointer in quad-local logical pixels: `[x, y, present (0/1), inside (0/1)]`.
+        pointer: [f32; 4],
+        /// Up to 8 user floats, zero-padded.
+        params: [f32; 8],
+        /// Up to 4 user colors (straight RGBA `0..255`, brightness-adjusted), zero-padded.
+        colors: [Rgba; 4],
+        /// Optional image bound as `shader_tex` / `shader_sampler`.
+        texture: Option<ImageData>,
+        clip: Rect,
+        round_clip: Option<(Rect, Corners)>,
+        mask: Option<(ImageData, Rect)>,
+    },
     /// Inner shadow without blur: the part of the shape not covered by itself inset by `spread` and
     /// moved by `offset` (a ring with spread, a top highlight with offset).
     Inset {
@@ -192,6 +211,14 @@ pub enum Item {
         clip: Rect,
         round_clip: Option<(Rect, Corners)>,
     },
+}
+
+/// Custom WGSL fragment shader registered with `Host::set_shader`. Shared via `Arc<str>`, so frames copy no source.
+#[derive(Debug, Clone)]
+pub struct ShaderData {
+    pub wgsl: Arc<str>,
+    /// Incremented on every `Host::set_shader`; backends cache compiled GPU pipelines by it.
+    pub generation: u64,
 }
 
 /// The byte order of a dynamic image's pixels. Both are premultiplied; `Bgra8` is what browsers and capture APIs produce.
@@ -1113,6 +1140,40 @@ fn transform_leaving_item(
                 .as_ref()
                 .map(|(img, mrect)| (img.clone(), xform_rect(*mrect, center, delta, scale))),
         },
+        Item::Shader {
+            rect,
+            radius,
+            shader,
+            time,
+            pointer,
+            params,
+            colors,
+            texture,
+            clip,
+            round_clip,
+            mask,
+        } => Item::Shader {
+            rect: xform_rect(*rect, center, delta, scale),
+            radius: radius.map(|r| r * s_min),
+            shader: shader.clone(),
+            time: *time,
+            pointer: *pointer,
+            params: *params,
+            colors: *colors,
+            texture: texture.clone(),
+            clip: xform_clip(*clip, parent_clip, child_owned_clip, center, delta, scale),
+            round_clip: xform_round_clip(
+                *round_clip,
+                parent_round_clip,
+                child_owned_round,
+                center,
+                delta,
+                scale,
+            ),
+            mask: mask
+                .as_ref()
+                .map(|(img, mrect)| (img.clone(), xform_rect(*mrect, center, delta, scale))),
+        },
         Item::Inset {
             rect,
             radius,
@@ -1551,10 +1612,12 @@ pub struct Host {
     pending_drag_move: Option<[f32; 2]>,
     drag_moves_inflight: u16,
     images: HashMap<String, ImageData>,
+    shaders: HashMap<String, ShaderData>,
     grids: HashMap<String, Arc<GridSnapshot>>,
     // Feeds `GridRow::version`. Shared by every row, so a version is never reused.
     grid_generation: u64,
     image_generation: u64,
+    shader_generation: u64,
     // Changes with every font change: a backend drops the text bitmaps it made with the old fonts.
     font_epoch: u64,
     /// Hides the caret, for reproducible captures.
@@ -1807,9 +1870,11 @@ impl Host {
             pending_drag_move: None,
             drag_moves_inflight: 0,
             images: HashMap::new(),
+            shaders: HashMap::new(),
             grids: HashMap::new(),
             grid_generation: 0,
             image_generation: 0,
+            shader_generation: 0,
             font_epoch: 0,
             hide_caret: false,
             keyframes_at: None,
@@ -2658,6 +2723,27 @@ impl Host {
     /// Stops drawing the image with this `source`; nodes that name it draw nothing.
     pub fn remove_image(&mut self, source: &str) {
         self.images.remove(source);
+        self.invalidate();
+    }
+
+    /// Registers a custom WGSL fragment shader under `name`. Nodes naming it in `Paint.shader` draw
+    /// with it, clipped to their `radius`, `mask`, `clip`, `round_clip`, and `opacity`.
+    ///
+    /// The WGSL source must define `fn shader_main(in: ShaderInput) -> vec4f` returning premultiplied
+    /// RGBA. Calling again replaces the shader and recompiles its GPU pipeline on the next frame.
+    pub fn set_shader(&mut self, name: impl Into<String>, wgsl: impl Into<String>) {
+        self.shader_generation += 1;
+        let shader = ShaderData {
+            wgsl: Arc::from(wgsl.into()),
+            generation: self.shader_generation,
+        };
+        self.shaders.insert(name.into(), shader);
+        self.invalidate();
+    }
+
+    /// Removes the custom shader registered under `name`; nodes naming it draw nothing.
+    pub fn remove_shader(&mut self, name: &str) {
+        self.shaders.remove(name);
         self.invalidate();
     }
 
@@ -4912,6 +4998,7 @@ impl Host {
                 virtual_lists: &self.virtual_lists,
                 bound_rows: &self.bound_rows,
                 images: &self.images,
+                shaders: &self.shaders,
                 grids: &self.grids,
                 cull_bounds: &self.cull_bounds,
                 cull_special: &self.cull_special,
@@ -5931,6 +6018,7 @@ struct Walker<'a> {
     virtual_lists: &'a HashMap<u16, (u64, VirtualList)>,
     bound_rows: &'a HashMap<u16, (u16, u64)>,
     images: &'a HashMap<String, ImageData>,
+    shaders: &'a HashMap<String, ShaderData>,
     grids: &'a HashMap<String, Arc<GridSnapshot>>,
     cull_bounds: &'a [[f32; 4]],
     cull_special: &'a [bool],
@@ -6809,6 +6897,55 @@ impl<'a> Walker<'a> {
                     radius,
                     top: color,
                     bottom: color,
+                    clip: body_clip,
+                    round_clip: body_round_clip,
+                    mask: mask.clone(),
+                });
+            }
+            if let Some(sp) = &paint.shader
+                && let Some(shader) = self.shaders.get(&sp.name)
+            {
+                let time = if !sp.animated || self.reduced_motion {
+                    0.
+                } else if let Some(at) = self.keyframes_at {
+                    at / 1000.
+                } else {
+                    self.looping = true;
+                    (self.now / 1000.) as f32
+                };
+                let pointer = match self.pointer {
+                    Some([px, py]) => {
+                        let lx = px - body_screen[0];
+                        let ly = py - body_screen[1];
+                        let inside = px >= body_on_screen[0]
+                            && px <= body_on_screen[0] + body_on_screen[2]
+                            && py >= body_on_screen[1]
+                            && py <= body_on_screen[1] + body_on_screen[3];
+                        [lx, ly, 1., if inside { 1. } else { 0. }]
+                    }
+                    None => [0.; 4],
+                };
+                let mut params = [0.; 8];
+                for (dst, &src) in params.iter_mut().zip(&sp.params) {
+                    *dst = src;
+                }
+                let mut colors = [[0u8; 4]; 4];
+                for (dst, &src) in colors.iter_mut().zip(&sp.colors) {
+                    *dst = body_inner.color(Value::color(src).rgba());
+                }
+                let texture = sp
+                    .texture
+                    .as_ref()
+                    .and_then(|src| self.images.get(src).cloned());
+                self.items.push(Item::Shader {
+                    rect: body_screen,
+                    radius,
+                    shader: shader.clone(),
+                    time,
+                    pointer,
+                    params,
+                    colors,
+                    texture,
                     clip: body_clip,
                     round_clip: body_round_clip,
                     mask: mask.clone(),
@@ -12667,5 +12804,125 @@ mount(ResizeApp);
         host.push(r#"{"ops":[]}"#.into());
         drain_replies(&mut host);
         assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn custom_shader_respects_registration_animation_pointer_reduced_motion_and_capture() {
+        const APP: &str = r#"
+            function jsnirMount() {
+                jsnir.batch(JSON.stringify({ ops: [
+                    { op: 'create', id: 1, node: { kind: 'column', style: { width: 200, height: 100 } } },
+                    { op: 'create', id: 2, parent: 1, node: {
+                        kind: 'box',
+                        style: { position: 'absolute', left: 20, top: 10, width: 100, height: 40 },
+                        paint: {
+                            radius: 6,
+                            shader: {
+                                name: 'wave',
+                                params: [0.5, 2.0],
+                                colors: [0x3b82f6ff, 0x171717ff],
+                                texture: 'atlas',
+                                animated: true
+                            }
+                        }
+                    } }
+                ] }));
+            }
+            function jsnirEvent(_, text) {}
+        "#;
+        let mut host = Host::new(APP.into(), "{}".into(), TextEngine::default());
+        drain_replies(&mut host);
+
+        // Unregistered shader emits nothing and does not animate.
+        let empty = host.frame(200., 100., 1., 4096);
+        assert!(!empty.animating);
+        assert!(
+            !empty
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Shader { .. }))
+        );
+
+        // Registering shader + texture emits `Item::Shader` and animates while visible.
+        host.set_shader("wave", "fn shader_main(in: ShaderInput) -> vec4f { return u.color0; }");
+        host.set_image("atlas".into(), vec![255; 4 * 4], [2, 2]);
+        host.pointer_move(Some([45., 25.]));
+        let (live, _) = host.render(200., 100., 1., 4096, 1500.);
+        assert!(live.animating);
+        let shader_item = live.items.iter().find_map(|item| match item {
+            Item::Shader {
+                rect,
+                radius,
+                time,
+                pointer,
+                params,
+                colors,
+                texture,
+                ..
+            } => Some((*rect, *radius, *time, *pointer, *params, *colors, texture.is_some())),
+            _ => None,
+        });
+        let (rect, radius, time, pointer, params, colors, has_tex) =
+            shader_item.expect("emitted Item::Shader");
+        assert_eq!(rect, [20., 10., 100., 40.]);
+        assert_eq!(radius, [6.; 4]);
+        assert!((time - 1.5).abs() < 1e-4, "{time}");
+        assert_eq!(pointer, [25., 15., 1., 1.]);
+        assert_eq!(&params[..2], &[0.5, 2.0]);
+        assert_eq!(colors[0], [0x3b, 0x82, 0xf6, 0xff]);
+        assert_eq!(colors[1], [0x17, 0x17, 0x17, 0xff]);
+        assert!(has_tex);
+
+        // Pointer outside the quad still reports quad-local offset with `inside == 0`.
+        host.pointer_move(Some([5., 5.]));
+        let (outside, _) = host.render(200., 100., 1., 4096, 1500.);
+        let ptr = outside
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Shader { pointer, .. } => Some(*pointer),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(ptr, [-15., -5., 1., 0.]);
+
+        // Reduced motion stops the loop and freezes `time` at 0.
+        host.set_reduced_motion(true);
+        let (rm, _) = host.render(200., 100., 1., 4096, 3000.);
+        assert!(!rm.animating);
+        let rm_time = rm
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Shader { time, .. } => Some(*time),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rm_time, 0.);
+
+        // `keyframes_at` (used by offscreen captures) settles `animating` and uses `keyframes_at / 1000`.
+        host.set_reduced_motion(false);
+        host.keyframes_at = Some(2500.);
+        let (cap, _) = host.render(200., 100., 1., 4096, 9000.);
+        assert!(!cap.animating);
+        let cap_time = cap
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Shader { time, .. } => Some(*time),
+                _ => None,
+            })
+            .unwrap();
+        assert!((cap_time - 2.5).abs() < 1e-4, "{cap_time}");
+
+        // Removing the shader stops drawing it.
+        host.remove_shader("wave");
+        let (gone, _) = host.render(200., 100., 1., 4096, 9000.);
+        assert!(
+            !gone
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Shader { .. }))
+        );
     }
 }
