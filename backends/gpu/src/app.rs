@@ -517,6 +517,8 @@ impl ApplicationHandler<AppEvent> for AppWindow {
                 Message::PushKeyed { key, text } => self.host.push_keyed(key, text),
                 Message::Image { source, rgba, size } => self.host.set_image(source, rgba, size),
                 Message::RemoveImage(source) => self.host.remove_image(&source),
+                Message::Shader { name, wgsl } => self.host.set_shader(name, wgsl),
+                Message::RemoveShader(name) => self.host.remove_shader(&name),
                 Message::CreateDynamicImage {
                     source,
                     size,
@@ -688,6 +690,11 @@ enum Message {
         size: [u32; 2],
     },
     RemoveImage(String),
+    Shader {
+        name: String,
+        wgsl: String,
+    },
+    RemoveShader(String),
     CreateDynamicImage {
         source: String,
         size: [u32; 2],
@@ -800,6 +807,17 @@ impl Pusher {
     }
     pub fn remove_image(&self, source: String) -> bool {
         self.send(Message::RemoveImage(source))
+    }
+    /// Registers a custom WGSL fragment shader under `name` (`Host::set_shader`).
+    pub fn shader(&self, name: impl Into<String>, wgsl: impl Into<String>) -> bool {
+        self.send(Message::Shader {
+            name: name.into(),
+            wgsl: wgsl.into(),
+        })
+    }
+    /// Removes the custom shader registered under `name` (`Host::remove_shader`).
+    pub fn remove_shader(&self, name: impl Into<String>) -> bool {
+        self.send(Message::RemoveShader(name.into()))
     }
     /// Creates or replaces the dynamic image `source` (`Host::create_dynamic_image`).
     pub fn create_dynamic_image(
@@ -1216,5 +1234,30 @@ mod tests {
                 i / 40
             );
         }
+    }
+
+    #[test]
+    fn a_capture_renders_an_animated_custom_shader_at_keyframes_at() {
+        let script = r#"function jsnirMount() { jsnir.batch(JSON.stringify({ ops: [
+            { op: 'create', id: 1, node: { kind: 'column' } },
+            { op: 'create', id: 2, parent: 1, node: { kind: 'box',
+                style: { position: 'absolute', left: 0, top: 0, width: 20, height: 20 },
+                paint: { shader: { name: 'fill-progress', params: [0.5], colors: [0x00ff00ff], animated: true } } } },
+        ] })); }"#;
+        let mut host = Host::new(script.into(), "{}".into(), TextEngine::default());
+        host.set_shader(
+            "fill-progress",
+            "fn shader_main(in: ShaderInput) -> vec4f { return select(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(u.color0.rgb, 1.0), in.uv.x < u.params0.x && u.time > 0.5); }",
+        );
+        host.keyframes_at = Some(1000.);
+        let path = std::env::temp_dir().join(format!("jsnir-shader-{}.ppm", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        capture_at(host, [20, 20], 1., false, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let body = &bytes[bytes.len() - 20 * 20 * 3..];
+        let at = |x: usize, y: usize| &body[(y * 20 + x) * 3..][..3];
+        assert_eq!(at(5, 10), [0, 255, 0]);
+        assert_eq!(at(15, 10), [0, 0, 0]);
     }
 }

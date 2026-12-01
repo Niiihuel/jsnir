@@ -1,6 +1,6 @@
 //! Turns the host's drawing items into GPU draws, packing text and icon bitmaps into the
 //! renderer's persistent texture atlas and caching them between frames without O(N²) eviction.
-use crate::renderer::{AtlasAlloc, Color, Draw, Image, Renderer};
+use crate::renderer::{AtlasAlloc, Color, Draw, Image, Renderer, ShaderDraw};
 use jsnir::{
     editor::EditorBitmapKey,
     host::{CellFlags, Corners, GridCell, Host, ImageData, Item, Rect},
@@ -592,6 +592,36 @@ impl View {
                             .rounded_clip(round_clip)
                             .masked(mask),
                     );
+                }
+                Item::Shader {
+                    rect,
+                    radius,
+                    shader,
+                    time,
+                    pointer,
+                    params,
+                    colors,
+                    texture,
+                    clip,
+                    round_clip,
+                    mask,
+                } => {
+                    let texture = texture.as_ref().map(|img| self.image(renderer, img));
+                    let mask = self.mask(renderer, mask);
+                    draws.push(Draw::Shader(Box::new(ShaderDraw {
+                        rect,
+                        clip,
+                        round_clip,
+                        radius,
+                        wgsl: shader.wgsl,
+                        generation: shader.generation,
+                        time,
+                        pointer,
+                        params,
+                        colors,
+                        texture,
+                        mask,
+                    })));
                 }
                 Item::Inset {
                     rect,

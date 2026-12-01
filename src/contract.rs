@@ -8,7 +8,7 @@ use crate::tree::{
     A11y, A11yLive, A11yRole, Align, Anchor, AnchorAlign, Animation, Axis, Cursor, Easing, Edges,
     Exiting, Font, Icon, InlineImage, InputPurpose, Justify, Keyframe, Node, Op, Paint,
     PlacementSubscription, Position, Property, Radius, Resize, ScrollAnchor, ScrollEdge, Scrollbar,
-    Shadow, Side, Span, Spring, Starting, Style, TextAlign, Transition, Tree, Variant,
+    ShaderPaint, Shadow, Side, Span, Spring, Starting, Style, TextAlign, Transition, Tree, Variant,
 };
 
 /// TypeScript type of a value that crosses the boundary.
@@ -856,6 +856,45 @@ fn decode_style(words: &[u32], i: &mut usize, strings: &mut [String]) -> Result<
     Ok(style)
 }
 
+fn decode_shader(
+    words: &[u32],
+    i: &mut usize,
+    strings: &mut [String],
+) -> Result<ShaderPaint, String> {
+    let smask = next_word(words, i)?;
+    let has_texture = smask & (1 << 0) != 0;
+    let animated = smask & (1 << 1) != 0;
+    let param_len = ((smask >> 4) & 0xf) as usize;
+    let color_len = ((smask >> 8) & 0xf) as usize;
+    if param_len > 8 {
+        return Err(format!("shader params count {param_len} exceeds 8"));
+    }
+    if color_len > 4 {
+        return Err(format!("shader colors count {color_len} exceeds 4"));
+    }
+    let name = take_str(words, i, strings)?;
+    let texture = if has_texture {
+        Some(take_str(words, i, strings)?)
+    } else {
+        None
+    };
+    let mut params = Vec::with_capacity(param_len);
+    for _ in 0..param_len {
+        params.push(next_f32(words, i)?);
+    }
+    let mut colors = Vec::with_capacity(color_len);
+    for _ in 0..color_len {
+        colors.push(next_word(words, i)?);
+    }
+    Ok(ShaderPaint {
+        name,
+        params,
+        colors,
+        texture,
+        animated,
+    })
+}
+
 fn decode_paint(words: &[u32], i: &mut usize, strings: &mut [String]) -> Result<Paint, String> {
     let mask = next_word(words, i)?;
     let mut paint = Paint::default();
@@ -951,6 +990,12 @@ fn decode_paint(words: &[u32], i: &mut usize, strings: &mut [String]) -> Result<
     }
     if mask & (1 << 30) != 0 {
         paint.backdrop_saturation = Some(next_f32(words, i)?);
+    }
+    if mask & (1 << 31) != 0 {
+        let mask2 = next_word(words, i)?;
+        if mask2 & (1 << 0) != 0 {
+            paint.shader = Some(Box::new(decode_shader(words, i, strings)?));
+        }
     }
     Ok(paint)
 }

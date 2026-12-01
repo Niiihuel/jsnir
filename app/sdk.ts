@@ -1121,6 +1121,26 @@ function tryWritePaint(start: number, paint: Paint): number {
     if (resizeCode !== undefined) { mask |= 1 << 28; u[p++] = resizeCode; }
     v = paint.backdropBlur; if (v !== undefined) { mask |= 1 << 29; f[p++] = v; }
     v = paint.backdropSaturation; if (v !== undefined) { mask |= 1 << 30; f[p++] = v; }
+    var shader = paint.shader;
+    if (shader !== undefined) {
+        if (shader.name === undefined || shader.name.length === 0) return -1;
+        var shp = shader.params;
+        var shc = shader.colors;
+        var shpLen = shp !== undefined ? shp.length : 0;
+        var shcLen = shc !== undefined ? shc.length : 0;
+        if (shpLen > 8 || shcLen > 4) return -1;
+        if (p + 4 + shpLen + shcLen > cmdCap) return -2;
+        mask |= 1 << 31;
+        u[p++] = 1 << 0;
+        var shMask = (shpLen << 4) | (shcLen << 8);
+        if (shader.texture !== undefined) shMask |= 1 << 0;
+        if (shader.animated) shMask |= 1 << 1;
+        u[p++] = shMask;
+        u[p++] = pushStr(shader.name);
+        if (shader.texture !== undefined) u[p++] = pushStr(shader.texture);
+        for (var si = 0; si < shpLen; si++) f[p++] = shp![si];
+        for (var si = 0; si < shcLen; si++) u[p++] = shc![si] >>> 0;
+    }
     u[start] = mask;
     return p;
 }

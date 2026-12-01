@@ -1550,7 +1550,14 @@ mod tests {
                             minValue: 0,
                             maxValue: 100
                         },
-                        scrollbar: { width: 6, thumb: 0x64748bff, track: 0x1e293bff, radius: 3, minThumb: 24, inset: 2, autoHide: true }
+                        scrollbar: { width: 6, thumb: 0x64748bff, track: 0x1e293bff, radius: 3, minThumb: 24, inset: 2, autoHide: true },
+                        shader: {
+                            name: "liquid-ascii",
+                            params: [0.65, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+                            colors: [0x3b82f6ff, 0x171717ff, 0xfafafaff],
+                            texture: "ascii-atlas",
+                            animated: true
+                        }
                     }
                 },
                     h(Box, {
@@ -1743,6 +1750,12 @@ mod tests {
                 let sb = paint.scrollbar.as_ref().expect("scrollbar");
                 assert_eq!(sb.width, 6.);
                 assert_eq!(sb.thumb, 0x64748bff);
+                let sh = paint.shader.as_deref().expect("shader");
+                assert_eq!(sh.name, "liquid-ascii");
+                assert_eq!(sh.params, vec![0.65, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+                assert_eq!(sh.colors, vec![0x3b82f6ff, 0x171717ff, 0xfafafaff]);
+                assert_eq!(sh.texture.as_deref(), Some("ascii-atlas"));
+                assert!(sh.animated);
                 assert_eq!(sb.track, Some(0x1e293bff));
                 assert_eq!(sb.min_thumb, 24.);
                 assert!(sb.auto_hide);
